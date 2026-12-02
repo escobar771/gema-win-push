@@ -14,7 +14,7 @@ const VAPID_PUBLIC_KEY =
   process.env.FCM_VAPID_PUBLIC_KEY ||
   "BBjC4C_qvq7cooKkokDOvg3ShHJZWYYwStb4zibY6vYLM6QWvtEjkPsBUW1PhJRkx5hpJL4ibXZUgrzJTkwk0WI";
 const PUSH_RELAY_SECRET = (process.env.PUSH_RELAY_SECRET || "").trim();
-const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "escobar771@gmail.com,admin@gemawin.app")
+const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "escobar771@gmail.com")
   .split(",")
   .map((e) => e.trim().toLowerCase())
   .filter(Boolean);
@@ -239,52 +239,77 @@ async function getFirebasePublicCerts() {
 }
 
 function verifyFirebaseJwtSignature(idToken, certs) {
-  const parts = idToken.split(".");
-  if (parts.length !== 3) return null;
-  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
-  const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-  const certPem = certs[header.kid];
-  if (!certPem || header.alg !== "RS256") return null;
+  try {
+    const parts = idToken.split(".");
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const certPem = certs[header.kid];
+    if (!certPem || header.alg !== "RS256") return null;
 
-  const verifier = crypto.createVerify("RSA-SHA256");
-  verifier.update(`${parts[0]}.${parts[1]}`);
-  verifier.end();
-  const isValidSig = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
-  if (!isValidSig) return null;
+    const verifier = crypto.createVerify("RSA-SHA256");
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const isValidSig = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
+    if (!isValidSig) return null;
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    payload.aud !== PROJECT_ID ||
-    payload.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
-    !payload.sub ||
-    Number(payload.exp || 0) <= nowSec
-  ) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
+      !payload.sub ||
+      Number(payload.exp || 0) <= nowSec
+    ) {
+      return null;
+    }
+    return payload;
+  } catch (_) {
     return null;
   }
-  return payload;
 }
 
 async function authorizeRequest(req) {
   const secretHeader = (req.headers["x-push-secret"] || "").trim();
   if (PUSH_RELAY_SECRET && secretHeader === PUSH_RELAY_SECRET) {
-    return { authorized: true };
+    return { authorized: true, status: 200 };
   }
 
   const authHeader = (req.headers.authorization || "").trim();
   const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  if (!idToken) return { authorized: false, reason: "Missing Bearer token" };
+  if (!idToken) {
+    return { authorized: false, status: 401, reason: "Missing Authorization Bearer token" };
+  }
 
   const certs = await getFirebasePublicCerts();
   const payloadJson = verifyFirebaseJwtSignature(idToken, certs);
   if (!payloadJson) {
-    return { authorized: false, reason: "Invalid or expired Firebase ID token" };
+    return { authorized: false, status: 401, reason: "Invalid or expired Firebase ID token" };
   }
 
-  const email = String(payloadJson.email || "").toLowerCase();
-  const isAdmin = ADMIN_EMAILS.includes(email) || email.includes("escobar");
-  if (!isAdmin) return { authorized: false, reason: "Admin privileges required" };
+  const email = String(payloadJson.email || "").trim().toLowerCase();
+  const isEmailVerified = payloadJson.email_verified === true;
+  const isAdmin = Boolean(email) && isEmailVerified && ADMIN_EMAILS.includes(email);
+  if (!isAdmin) {
+    return { authorized: false, status: 403, reason: "Admin privileges required" };
+  }
 
-  return { authorized: true, email };
+  return { authorized: true, status: 200, email };
+}
+
+async function requireAdminAuth(req, res, next) {
+  try {
+    const authCheck = await authorizeRequest(req);
+    if (!authCheck.authorized) {
+      return res.status(authCheck.status || 401).json({
+        error: authCheck.reason || "Unauthorized"
+      });
+    }
+    req.adminUser = authCheck;
+    return next();
+  } catch (err) {
+    console.error("Auth error:", err);
+    return res.status(401).json({ error: "Failed to verify Firebase ID token" });
+  }
 }
 
 app.get("/health", (_req, res) => {
@@ -292,17 +317,13 @@ app.get("/health", (_req, res) => {
     ok: true,
     service: "gemawin-external-fcm-v1-relay",
     projectId: PROJECT_ID,
-    vapidConfigured: Boolean(VAPID_PUBLIC_KEY)
+    vapidConfigured: Boolean(VAPID_PUBLIC_KEY),
+    adminCount: ADMIN_EMAILS.length
   });
 });
 
 async function handlePushDispatch(req, res) {
   try {
-    const authCheck = await authorizeRequest(req);
-    if (!authCheck.authorized) {
-      return res.status(401).json({ error: authCheck.reason || "Unauthorized" });
-    }
-
     const accessToken = await getAccessToken();
     const tokenMap = await collectRegisteredTokens(accessToken);
     const tokens = Array.from(tokenMap.keys());
@@ -363,8 +384,8 @@ async function handlePushDispatch(req, res) {
   }
 }
 
-app.post("/api/push/new-raffle", handlePushDispatch);
-app.post("/", handlePushDispatch);
+app.post("/api/push/new-raffle", requireAdminAuth, handlePushDispatch);
+app.post("/", requireAdminAuth, handlePushDispatch);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
