@@ -110,6 +110,15 @@ async function collectRegisteredTokens(accessToken) {
     }
   }
 
+  // 3. Colección users/{uid} (respaldo si fcm_tokens aún no se sincronizó)
+  const usersDocs = await listCollectionDocs(accessToken, "users");
+  for (const userDoc of usersDocs) {
+    const uid = userDoc.name.split("/").pop();
+    const fields = userDoc.fields || {};
+    const singleToken = fields.fcmToken?.stringValue || "";
+    if (singleToken) registerToken(singleToken, null, uid);
+  }
+
   return tokenMap;
 }
 
@@ -146,6 +155,50 @@ async function deleteInvalidTokensFromFirestore(accessToken, invalidTokens, toke
   return cleaned;
 }
 
+function resolveClickAction(action, type, route) {
+  const normAction = String(action || "").trim().toUpperCase();
+  const normType = String(type || "").trim().toUpperCase();
+  const normRoute = String(route || "").trim().toLowerCase();
+
+  if (
+    normAction === "OPEN_ENCUESTA" ||
+    normType === "OPEN_ENCUESTA" ||
+    normType === "POLL" ||
+    normType === "ENCUESTA" ||
+    normType === "GLOBAL_POLL" ||
+    normType === "GLOBAL_ANNOUNCEMENT" ||
+    normType === "ANNOUNCEMENT" ||
+    normType === "AVISO_GLOBAL" ||
+    normRoute.includes("encuesta")
+  ) {
+    return "com.example.gemawin.OPEN_ENCUESTA";
+  }
+
+  if (
+    normAction === "OPEN_LIVE_DRAW" ||
+    normType === "LIVE_DRAW" ||
+    normType === "GLOBAL_DRAW_STARTED" ||
+    normType === "DRAW_STARTED" ||
+    normType === "SORTEO_INICIADO" ||
+    normType === "SORTEO_EN_VIVO" ||
+    normType === "SOLD_OUT_GLOBAL" ||
+    normRoute.includes("live_draw")
+  ) {
+    return "com.example.gemawin.OPEN_LIVE_DRAW";
+  }
+
+  if (
+    normAction === "OPEN_HOME" ||
+    normType === "PROMO" ||
+    normType === "GOLDEN_TICKET" ||
+    normRoute === "home"
+  ) {
+    return "com.example.gemawin.OPEN_HOME";
+  }
+
+  return "com.example.gemawin.OPEN_ACTIVE_RAFFLE";
+}
+
 async function sendFcmV1Message(accessToken, target, payload) {
   const fcmUrl = `https://fcm.googleapis.com/v1/projects/${PROJECT_ID}/messages:send`;
   const title = String(payload.title || "🎉 ¡Nuevo Sorteo Activo en Gema Win!").trim();
@@ -160,7 +213,10 @@ async function sendFcmV1Message(accessToken, target, payload) {
   const raffleTitle = String(payload.raffleTitle || title);
   const isFlash = String(Boolean(payload.isFlash));
   const alertId = String(payload.alertId || `${type}_${raffleId || Date.now()}`);
-  const topic = String(payload.topic || "sorteos_globales");
+  const topic = String(payload.topic || "all_users");
+  const resolvedClickAction = resolveClickAction(action, type, route);
+  const openEncuestaFlag =
+    Boolean(payload.openEncuesta) || resolvedClickAction === "com.example.gemawin.OPEN_ENCUESTA";
 
   const message = {
     ...target,
@@ -172,19 +228,27 @@ async function sendFcmV1Message(accessToken, target, payload) {
       raffleId,
       raffleTitle,
       isFlash,
+      openEncuesta: String(openEncuestaFlag),
       alertId,
       topic,
       title,
       body,
       vapidPublicKey: VAPID_PUBLIC_KEY,
-      click_action: "com.example.gemawin.OPEN_ACTIVE_RAFFLE"
+      click_action: resolvedClickAction
     },
     android: {
       priority: "HIGH",
+      ttl: "86400s",
       notification: {
+        title,
+        body,
         channel_id: "rifas_gema_channel",
         sound: "default",
-        click_action: "com.example.gemawin.OPEN_ACTIVE_RAFFLE"
+        default_sound: true,
+        default_vibrate_timings: true,
+        notification_priority: "PRIORITY_MAX",
+        visibility: "PUBLIC",
+        click_action: resolvedClickAction
       }
     }
   };
@@ -324,19 +388,23 @@ app.get("/health", (_req, res) => {
 
 async function handlePushDispatch(req, res) {
   try {
+
     const accessToken = await getAccessToken();
     const tokenMap = await collectRegisteredTokens(accessToken);
     const tokens = Array.from(tokenMap.keys());
     const payload = req.body || {};
 
+    const topicName = String(payload.topic || "all_users");
+
     if (tokens.length === 0) {
       const topicResult = await sendFcmV1Message(
         accessToken,
-        { topic: String(payload.topic || "sorteos_globales") },
+        { topic: topicName },
         payload
       );
       return res.json({
         mode: "topic",
+        topic: topicName,
         sentCount: topicResult.ok ? 1 : 0,
         failureCount: topicResult.ok ? 0 : 1,
         cleanedCount: 0,
@@ -370,6 +438,17 @@ async function handlePushDispatch(req, res) {
       tokenMap
     );
 
+    if (sentCount === 0) {
+      const topicFallback = await sendFcmV1Message(
+        accessToken,
+        { topic: topicName },
+        payload
+      );
+      if (topicFallback.ok) {
+        sentCount = 1;
+      }
+    }
+
     return res.json({
       mode: "fcm_http_v1_tokens",
       totalTokens: tokens.length,
@@ -385,6 +464,7 @@ async function handlePushDispatch(req, res) {
 }
 
 app.post("/api/push/new-raffle", requireAdminAuth, handlePushDispatch);
+app.post("/api/push/global", requireAdminAuth, handlePushDispatch);
 app.post("/", requireAdminAuth, handlePushDispatch);
 
 const PORT = process.env.PORT || 3000;
