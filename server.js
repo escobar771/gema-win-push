@@ -623,4 +623,102 @@ app.post("/api/tokens/register", tokenRateLimiter, requireFirebaseUserAuth, asyn
     });
   } catch (err) {
     console.error("Error registrando token FCM:", err);
-    return res.status(500).json({ error: "No se pudo registrar el token FCM."
+    return res.status(500).json({ error: "No se pudo eliminar el token FCM." });
+  }
+});
+
+async function handlePushDispatch(req, res) {
+  try {
+    if (!hasServiceAccountConfigured()) {
+      return res.status(503).json({ error: "FIREBASE_SERVICE_ACCOUNT_JSON no configurado." });
+    }
+
+    const validation = validateDispatchPayload(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const payload = validation.data;
+    const accessToken = await getAccessToken();
+
+    // Envío directo a un dispositivo específico (ej. ganador o pago)
+    if (payload.targetToken) {
+      const directResult = await sendFcmV1Message(
+        accessToken,
+        { token: payload.targetToken },
+        payload
+      );
+      if (!directResult.ok) {
+        return res.status(directResult.status || 502).json({
+          mode: "single_token",
+          sentCount: 0,
+          failureCount: 1,
+          errorCode: directResult.errorCode,
+          error: directResult.message
+        });
+      }
+      return res.json({
+        mode: "single_token",
+        sentCount: 1,
+        failureCount: 0,
+        messageId: directResult.name
+      });
+    }
+
+    // Deduplicación en servidor para difusión global
+    if (isEventRecentlyDispatched(payload.eventId)) {
+      return res.json({
+        mode: "fcm_http_v1_single_topic",
+        topic: GLOBAL_TOPIC,
+        eventId: payload.eventId,
+        deduplicated: true,
+        sentCount: 0,
+        failureCount: 0
+      });
+    }
+
+    // Difusión global estricta por TÓPICO ÚNICO ('all_users') sin multicast duplicado
+    const topicResult = await sendFcmV1Message(
+      accessToken,
+      { topic: GLOBAL_TOPIC },
+      payload
+    );
+
+    if (!topicResult.ok) {
+      return res.status(topicResult.status || 502).json({
+        mode: "fcm_http_v1_single_topic",
+        topic: GLOBAL_TOPIC,
+        eventId: payload.eventId,
+        sentCount: 0,
+        failureCount: 1,
+        errorCode: topicResult.errorCode,
+        error: topicResult.message
+      });
+    }
+
+    markEventDispatched(payload.eventId);
+
+    return res.json({
+      mode: "fcm_http_v1_single_topic",
+      topic: GLOBAL_TOPIC,
+      eventId: payload.eventId,
+      messageId: topicResult.name,
+      sentCount: 1,
+      failureCount: 0,
+      invalidTokens: []
+    });
+  } catch (err) {
+    console.error("FCM HTTP v1 relay error:", err);
+    return res.status(500).json({ error: err.message || "Internal error" });
+  }
+}
+
+app.post("/api/push/new-raffle", pushRateLimiter, requireAdminAuth, handlePushDispatch);
+app.post("/api/push/global", pushRateLimiter, requireAdminAuth, handlePushDispatch);
+app.post("/api/push/direct", pushRateLimiter, requireAdminAuth, handlePushDispatch);
+app.post("/", pushRateLimiter, requireAdminAuth, handlePushDispatch);
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT} (tópico único: ${GLOBAL_TOPIC})`);
+});
