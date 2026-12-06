@@ -4,41 +4,49 @@ const crypto = require("crypto");
 const { GoogleAuth } = require("google-auth-library");
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+app.disable("x-powered-by");
+app.use(express.json({ limit: "256kb" }));
 
-const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0774111996";
-const DATABASE_ID =
+const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0774111996").trim();
+const DATABASE_ID = (
   process.env.FIRESTORE_DATABASE_ID ||
-  "ai-studio-android-rifasgem-80404372-dd69-4643-9d8e-2a4f76d5c133";
-const VAPID_PUBLIC_KEY =
-  process.env.FCM_VAPID_PUBLIC_KEY ||
-  "BBjC4C_qvq7cooKkokDOvg3ShHJZWYYwStb4zibY6vYLM6QWvtEjkPsBUW1PhJRkx5hpJL4ibXZUgrzJTkwk0WI";
+  "ai-studio-android-rifasgem-80404372-dd69-4643-9d8e-2a4f76d5c133"
+).trim();
+const GLOBAL_TOPIC = "all_users";
 const PUSH_RELAY_SECRET = (process.env.PUSH_RELAY_SECRET || "").trim();
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "escobar771@gmail.com")
   .split(",")
   .map((e) => e.trim().toLowerCase())
   .filter(Boolean);
 
+function hasServiceAccountConfigured() {
+  return Boolean((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim());
+}
+
 function getServiceAccountCredentials() {
   const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
   if (!raw) {
-    throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON no está configurado.");
+    throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON no está configurado en el servidor.");
   }
   return JSON.parse(raw);
 }
 
-const googleAuth = new GoogleAuth({
-  credentials: process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-    ? getServiceAccountCredentials()
-    : undefined,
-  scopes: [
-    "https://www.googleapis.com/auth/firebase.messaging",
-    "https://www.googleapis.com/auth/datastore"
-  ]
-});
+let cachedGoogleAuth = null;
+function getGoogleAuth() {
+  if (!cachedGoogleAuth) {
+    cachedGoogleAuth = new GoogleAuth({
+      credentials: getServiceAccountCredentials(),
+      scopes: [
+        "https://www.googleapis.com/auth/firebase.messaging",
+        "https://www.googleapis.com/auth/datastore"
+      ]
+    });
+  }
+  return cachedGoogleAuth;
+}
 
 async function getAccessToken() {
-  const client = await googleAuth.getClient();
+  const client = await getGoogleAuth().getClient();
   const res = await client.getAccessToken();
   return typeof res === "string" ? res : res.token;
 }
@@ -51,239 +59,63 @@ function firestoreBaseUrl() {
   return `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 }
 
-async function listCollectionDocs(accessToken, collectionPath) {
-  const docs = [];
-  let pageToken = "";
-  do {
-    const url = `${firestoreBaseUrl()}/${collectionPath}?pageSize=300${
-      pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""
-    }`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    });
-    if (!resp.ok) break;
-    const json = await resp.json();
-    if (Array.isArray(json.documents)) {
-      docs.push(...json.documents);
-    }
-    pageToken = json.nextPageToken || "";
-  } while (pageToken);
-  return docs;
-}
-
-async function collectRegisteredTokens(accessToken) {
-  const tokenMap = new Map();
-
-  const registerToken = (token, docName, uid) => {
-    const clean = typeof token === "string" ? token.trim() : "";
-    if (!clean || clean.length < 20) return;
-    if (!tokenMap.has(clean)) tokenMap.set(clean, []);
-    tokenMap.get(clean).push({ docName, uid: uid || "" });
-  };
-
-  // 1. Colección global fcm_tokens
-  const fcmDocs = await listCollectionDocs(accessToken, "fcm_tokens");
-  for (const doc of fcmDocs) {
-    const fields = doc.fields || {};
-    if (fields.active && fields.active.booleanValue === false) continue;
-    const token = fields.token?.stringValue || "";
-    const uid = fields.uid?.stringValue || "";
-    registerToken(token, doc.name, uid);
-  }
-
-  // 2. Colección usuarios/{uid}/fcmTokens
-  const usuariosDocs = await listCollectionDocs(accessToken, "usuarios");
-  for (const uDoc of usuariosDocs) {
-    const uid = uDoc.name.split("/").pop();
-    const fields = uDoc.fields || {};
-    const singleToken = fields.fcmToken?.stringValue || "";
-    if (singleToken) registerToken(singleToken, null, uid);
-    const arrayVals = fields.fcmTokens?.arrayValue?.values || [];
-    for (const v of arrayVals) {
-      if (v.stringValue) registerToken(v.stringValue, null, uid);
-    }
-    const subDocs = await listCollectionDocs(accessToken, `usuarios/${uid}/fcmTokens`);
-    for (const sub of subDocs) {
-      const subFields = sub.fields || {};
-      if (subFields.active && subFields.active.booleanValue === false) continue;
-      registerToken(subFields.token?.stringValue || "", sub.name, uid);
-    }
-  }
-
-  // 3. Colección users/{uid} (respaldo si fcm_tokens aún no se sincronizó)
-  const usersDocs = await listCollectionDocs(accessToken, "users");
-  for (const userDoc of usersDocs) {
-    const uid = userDoc.name.split("/").pop();
-    const fields = userDoc.fields || {};
-    const singleToken = fields.fcmToken?.stringValue || "";
-    if (singleToken) registerToken(singleToken, null, uid);
-  }
-
-  return tokenMap;
-}
-
-async function deleteInvalidTokensFromFirestore(accessToken, invalidTokens, tokenMap) {
-  if (!invalidTokens.length) return 0;
-  let cleaned = 0;
-
-  for (const badToken of invalidTokens) {
-    const hashId = tokenDocId(badToken);
-    const entries = tokenMap.get(badToken) || [];
-    const urlsToDelete = new Set([
-      `${firestoreBaseUrl()}/fcm_tokens/${hashId}`
-    ]);
-    for (const entry of entries) {
-      if (entry.docName) {
-        urlsToDelete.add(`https://firestore.googleapis.com/v1/${entry.docName}`);
-      }
-      if (entry.uid) {
-        urlsToDelete.add(`${firestoreBaseUrl()}/usuarios/${entry.uid}/fcmTokens/${hashId}`);
-      }
-    }
-
-    for (const url of urlsToDelete) {
-      try {
-        await fetch(url, {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${accessToken}` }
+// =========================================================================
+// Rate Limiting y Deduplicación en Memoria (protección contra abuso/doble envío)
+// =========================================================================
+function createRateLimiter({ windowMs, maxRequests }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = (req.headers["x-forwarded-for"] || req.ip || "unknown")
+      .toString()
+      .split(",")[0]
+      .trim();
+    const record = hits.get(key);
+    if (!record || now > record.resetAt) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+    } else {
+      record.count += 1;
+      if (record.count > maxRequests) {
+        return res.status(429).json({
+          error: "Demasiadas solicitudes. Intenta nuevamente en unos segundos."
         });
-      } catch (_) {}
-    }
-    cleaned++;
-  }
-
-  return cleaned;
-}
-
-function resolveClickAction(action, type, route) {
-  const normAction = String(action || "").trim().toUpperCase();
-  const normType = String(type || "").trim().toUpperCase();
-  const normRoute = String(route || "").trim().toLowerCase();
-
-  if (
-    normAction === "OPEN_ENCUESTA" ||
-    normType === "OPEN_ENCUESTA" ||
-    normType === "POLL" ||
-    normType === "ENCUESTA" ||
-    normType === "GLOBAL_POLL" ||
-    normType === "GLOBAL_ANNOUNCEMENT" ||
-    normType === "ANNOUNCEMENT" ||
-    normType === "AVISO_GLOBAL" ||
-    normRoute.includes("encuesta")
-  ) {
-    return "com.example.gemawin.OPEN_ENCUESTA";
-  }
-
-  if (
-    normAction === "OPEN_LIVE_DRAW" ||
-    normType === "LIVE_DRAW" ||
-    normType === "GLOBAL_DRAW_STARTED" ||
-    normType === "DRAW_STARTED" ||
-    normType === "SORTEO_INICIADO" ||
-    normType === "SORTEO_EN_VIVO" ||
-    normType === "SOLD_OUT_GLOBAL" ||
-    normRoute.includes("live_draw")
-  ) {
-    return "com.example.gemawin.OPEN_LIVE_DRAW";
-  }
-
-  if (
-    normAction === "OPEN_HOME" ||
-    normType === "PROMO" ||
-    normType === "GOLDEN_TICKET" ||
-    normRoute === "home"
-  ) {
-    return "com.example.gemawin.OPEN_HOME";
-  }
-
-  return "com.example.gemawin.OPEN_ACTIVE_RAFFLE";
-}
-
-async function sendFcmV1Message(accessToken, target, payload) {
-  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${PROJECT_ID}/messages:send`;
-  const title = String(payload.title || "🎉 ¡Nuevo Sorteo Activo en Gema Win!").trim();
-  const body = String(
-    payload.body ||
-      "Ya está disponible un nuevo sorteo. Toca aquí para abrir el sorteo activo y elegir tus números."
-  ).trim();
-  const type = String(payload.type || "NEW_RAFFLE");
-  const action = String(payload.action || "OPEN_ACTIVE_RAFFLE");
-  const route = String(payload.route || "active_raffle");
-  const raffleId = String(payload.raffleId || "");
-  const raffleTitle = String(payload.raffleTitle || title);
-  const isFlash = String(Boolean(payload.isFlash));
-  const alertId = String(payload.alertId || `${type}_${raffleId || Date.now()}`);
-  const topic = String(payload.topic || "all_users");
-  const resolvedClickAction = resolveClickAction(action, type, route);
-  const openEncuestaFlag =
-    Boolean(payload.openEncuesta) || resolvedClickAction === "com.example.gemawin.OPEN_ENCUESTA";
-
-  const message = {
-    ...target,
-    notification: { title, body },
-    data: {
-      type,
-      action,
-      route,
-      raffleId,
-      raffleTitle,
-      isFlash,
-      openEncuesta: String(openEncuestaFlag),
-      alertId,
-      topic,
-      title,
-      body,
-      vapidPublicKey: VAPID_PUBLIC_KEY,
-      click_action: resolvedClickAction
-    },
-    android: {
-      priority: "HIGH",
-      ttl: "86400s",
-      notification: {
-        title,
-        body,
-        channel_id: "rifas_gema_channel",
-        sound: "default",
-        default_sound: true,
-        default_vibrate_timings: true,
-        notification_priority: "PRIORITY_MAX",
-        visibility: "PUBLIC",
-        click_action: resolvedClickAction
       }
     }
-  };
-
-  const resp = await fetch(fcmUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({ message })
-  });
-
-  const text = await resp.text();
-  let json = {};
-  try {
-    json = JSON.parse(text);
-  } catch (_) {}
-
-  if (resp.ok) {
-    return { ok: true, name: json.name || "" };
-  }
-
-  const fcmErrorCode =
-    json?.error?.details?.find((d) => d.errorCode)?.errorCode ||
-    json?.error?.status ||
-    "";
-  return {
-    ok: false,
-    status: resp.status,
-    errorCode: fcmErrorCode,
-    message: json?.error?.message || text
+    if (hits.size > 2000) {
+      for (const [k, v] of hits.entries()) {
+        if (now > v.resetAt) hits.delete(k);
+      }
+    }
+    return next();
   };
 }
 
+const pushRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 25 });
+const tokenRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 40 });
+
+const recentDispatchedEvents = new Map();
+const EVENT_DEDUP_TTL_MS = 5 * 60 * 1000;
+
+function isEventRecentlyDispatched(eventId) {
+  const cleanId = String(eventId || "").trim();
+  if (!cleanId) return false;
+  const now = Date.now();
+  for (const [k, expiresAt] of recentDispatchedEvents.entries()) {
+    if (now > expiresAt) recentDispatchedEvents.delete(k);
+  }
+  const existing = recentDispatchedEvents.get(cleanId);
+  return Boolean(existing && now <= existing);
+}
+
+function markEventDispatched(eventId) {
+  const cleanId = String(eventId || "").trim();
+  if (!cleanId) return;
+  recentDispatchedEvents.set(cleanId, Date.now() + EVENT_DEDUP_TTL_MS);
+}
+
+// =========================================================================
+// Verificación de Firebase Auth ID Token (JWT RS256)
+// =========================================================================
 let cachedCerts = { certs: null, expiresAt: 0 };
 
 async function getFirebasePublicCerts() {
@@ -293,7 +125,9 @@ async function getFirebasePublicCerts() {
   const resp = await fetch(
     "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
   );
-  if (!resp.ok) throw new Error("No se pudieron obtener certificados públicos de Firebase Auth");
+  if (!resp.ok) {
+    throw new Error("No se pudieron obtener certificados públicos de Firebase Auth");
+  }
   const cacheControl = resp.headers.get("cache-control") || "";
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
   const ttlMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600 * 1000;
@@ -332,142 +166,461 @@ function verifyFirebaseJwtSignature(idToken, certs) {
   }
 }
 
-async function authorizeRequest(req) {
-  const secretHeader = (req.headers["x-push-secret"] || "").trim();
-  if (PUSH_RELAY_SECRET && secretHeader === PUSH_RELAY_SECRET) {
-    return { authorized: true, status: 200 };
-  }
-
+async function verifyBearerUser(req) {
   const authHeader = (req.headers.authorization || "").trim();
   const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
   if (!idToken) {
-    return { authorized: false, status: 401, reason: "Missing Authorization Bearer token" };
+    return { ok: false, status: 401, reason: "Missing Authorization Bearer token" };
   }
-
   const certs = await getFirebasePublicCerts();
   const payloadJson = verifyFirebaseJwtSignature(idToken, certs);
   if (!payloadJson) {
-    return { authorized: false, status: 401, reason: "Invalid or expired Firebase ID token" };
+    return { ok: false, status: 401, reason: "Invalid or expired Firebase ID token" };
   }
+  return {
+    ok: true,
+    uid: String(payloadJson.sub || "").trim(),
+    email: String(payloadJson.email || "").trim().toLowerCase(),
+    emailVerified:
+      payloadJson.email_verified === true ||
+      String(payloadJson.firebase?.sign_in_provider || "").toLowerCase() === "google.com"
+  };
+}
 
-  const email = String(payloadJson.email || "").trim().toLowerCase();
-  const isEmailVerified = payloadJson.email_verified === true;
-  const isAdmin = Boolean(email) && isEmailVerified && ADMIN_EMAILS.includes(email);
-  if (!isAdmin) {
-    return { authorized: false, status: 403, reason: "Admin privileges required" };
-  }
-
-  return { authorized: true, status: 200, email };
+function timingSafeSecretEquals(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 async function requireAdminAuth(req, res, next) {
   try {
-    const authCheck = await authorizeRequest(req);
-    if (!authCheck.authorized) {
-      return res.status(authCheck.status || 401).json({
-        error: authCheck.reason || "Unauthorized"
-      });
+    const secretHeader = (req.headers["x-push-secret"] || "").trim();
+    if (PUSH_RELAY_SECRET && timingSafeSecretEquals(secretHeader, PUSH_RELAY_SECRET)) {
+      req.adminUser = { authorized: true, method: "secret" };
+      return next();
     }
-    req.adminUser = authCheck;
+
+    const userCheck = await verifyBearerUser(req);
+    if (!userCheck.ok) {
+      return res.status(userCheck.status).json({ error: userCheck.reason });
+    }
+    const isAdmin =
+      Boolean(userCheck.email) &&
+      userCheck.emailVerified &&
+      ADMIN_EMAILS.includes(userCheck.email);
+    if (!isAdmin) {
+      return res.status(403).json({ error: "Admin privileges required" });
+    }
+    req.adminUser = { authorized: true, method: "firebase_jwt", email: userCheck.email, uid: userCheck.uid };
     return next();
   } catch (err) {
-    console.error("Auth error:", err);
+    console.error("Admin auth error:", err);
+    return res.status(401).json({ error: "Failed to verify authorization" });
+  }
+}
+
+async function requireFirebaseUserAuth(req, res, next) {
+  try {
+    const userCheck = await verifyBearerUser(req);
+    if (!userCheck.ok) {
+      return res.status(userCheck.status).json({ error: userCheck.reason });
+    }
+    req.firebaseUser = userCheck;
+    return next();
+  } catch (err) {
+    console.error("User auth error:", err);
     return res.status(401).json({ error: "Failed to verify Firebase ID token" });
   }
 }
 
+// =========================================================================
+// Registro Autenticado de Tokens FCM en Firestore desde el Backend
+// =========================================================================
+async function upsertFcmTokenInFirestore(accessToken, { token, uid, email, platform, appVersion }) {
+  const hashId = tokenDocId(token);
+  const nowIso = new Date().toISOString();
+
+  const fcmDocUrl = `${firestoreBaseUrl()}/fcm_tokens/${hashId}`;
+  const fcmDocBody = {
+    fields: {
+      token: { stringValue: token },
+      uid: { stringValue: uid },
+      email: { stringValue: email },
+      platform: { stringValue: platform },
+      appVersion: { stringValue: appVersion },
+      active: { booleanValue: true },
+      topic: { stringValue: GLOBAL_TOPIC },
+      topics: { arrayValue: { values: [{ stringValue: GLOBAL_TOPIC }] } },
+      updatedAtIso: { stringValue: nowIso }
+    }
+  };
+  await fetch(fcmDocUrl, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(fcmDocBody)
+  });
+
+  if (uid) {
+    const userDocUrl =
+      `${firestoreBaseUrl()}/users/${encodeURIComponent(uid)}` +
+      `?updateMask.fieldPaths=fcmToken&updateMask.fieldPaths=fcmPlatform&updateMask.fieldPaths=fcmUpdatedAtIso`;
+    await fetch(userDocUrl, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        fields: {
+          fcmToken: { stringValue: token },
+          fcmPlatform: { stringValue: platform },
+          fcmUpdatedAtIso: { stringValue: nowIso }
+        }
+      })
+    });
+
+    const userTokenSubUrl = `${firestoreBaseUrl()}/usuarios/${encodeURIComponent(uid)}/fcmTokens/${hashId}`;
+    await fetch(userTokenSubUrl, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        fields: {
+          token: { stringValue: token },
+          uid: { stringValue: uid },
+          email: { stringValue: email },
+          platform: { stringValue: platform },
+          active: { booleanValue: true },
+          updatedAtIso: { stringValue: nowIso }
+        }
+      })
+    });
+  }
+}
+
+async function deleteFcmTokenFromFirestore(accessToken, { token, uid }) {
+  const hashId = tokenDocId(token);
+  const urls = [`${firestoreBaseUrl()}/fcm_tokens/${hashId}`];
+  if (uid) {
+    urls.push(`${firestoreBaseUrl()}/usuarios/${encodeURIComponent(uid)}/fcmTokens/${hashId}`);
+  }
+  await Promise.all(
+    urls.map((url) =>
+      fetch(url, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${accessToken}` }
+      }).catch(() => null)
+    )
+  );
+}
+
+// =========================================================================
+// Enrutamiento Estandarizado & Envío Real FCM HTTP v1
+// =========================================================================
+function resolveClickAction(action, type, route) {
+  const normAction = String(action || "").trim().toUpperCase();
+  const normType = String(type || "").trim().toUpperCase();
+  const normRoute = String(route || "").trim().toLowerCase();
+
+  if (
+    normAction === "OPEN_ENCUESTA" ||
+    normType === "OPEN_ENCUESTA" ||
+    normType === "POLL" ||
+    normType === "ENCUESTA" ||
+    normType === "GLOBAL_POLL" ||
+    normType === "GLOBAL_ANNOUNCEMENT" ||
+    normType === "ANNOUNCEMENT" ||
+    normType === "AVISO_GLOBAL" ||
+    normRoute.includes("encuesta")
+  ) {
+    return "com.example.gemawin.OPEN_ENCUESTA";
+  }
+
+  if (
+    normAction === "OPEN_LIVE_DRAW" ||
+    normType === "LIVE_DRAW" ||
+    normType === "GLOBAL_DRAW_STARTED" ||
+    normType === "DRAW_STARTED" ||
+    normType === "SORTEO_INICIADO" ||
+    normType === "SORTEO_EN_VIVO" ||
+    normType === "SOLD_OUT_GLOBAL" ||
+    normRoute === "live_draw"
+  ) {
+    return "com.example.gemawin.OPEN_LIVE_DRAW";
+  }
+
+  if (
+    normAction === "OPEN_WINNERS" ||
+    normType === "WINNERS" ||
+    normType === "GANADORES" ||
+    normType === "PAST_WINNERS" ||
+    normRoute === "winners" ||
+    normRoute === "ganadores"
+  ) {
+    return "com.example.gemawin.OPEN_WINNERS";
+  }
+
+  if (
+    normAction === "OPEN_WINNER_FLYER" ||
+    normAction === "OPEN_VICTORY_MODAL" ||
+    normType === "WINNER" ||
+    normType === "WINNER_FLYER" ||
+    normType === "VICTORY" ||
+    normType === "WINNER_REVEALED" ||
+    normRoute === "winner_flyer"
+  ) {
+    return "com.example.gemawin.OPEN_WINNER_FLYER";
+  }
+
+  if (
+    normAction === "OPEN_CARTON" ||
+    normType === "CARTON" ||
+    normType === "BOLETOS" ||
+    normType === "TICKETS" ||
+    normRoute === "carton" ||
+    normRoute === "boletos"
+  ) {
+    return "com.example.gemawin.OPEN_CARTON";
+  }
+
+  if (
+    normAction === "OPEN_ADMIN_PAGOS" ||
+    normType === "ADMIN_PAGOS" ||
+    normType === "NEW_ORDER" ||
+    normType === "NEW_PAYMENT" ||
+    normType === "PENDING_PAYMENT" ||
+    normType === "ORDER_CREATED" ||
+    normRoute === "admin_pagos"
+  ) {
+    return "com.example.gemawin.OPEN_ADMIN_PAGOS";
+  }
+
+  if (
+    normAction === "OPEN_ADMIN_TESTIMONIOS" ||
+    normType === "ADMIN_TESTIMONIOS" ||
+    normType === "NEW_TESTIMONIAL" ||
+    normType === "PENDING_TESTIMONIAL" ||
+    normRoute === "admin_testimonios"
+  ) {
+    return "com.example.gemawin.OPEN_ADMIN_TESTIMONIOS";
+  }
+
+  if (
+    normAction === "OPEN_CARTON_REJECTED" ||
+    normType === "PAYMENT_REJECTED" ||
+    normType === "ORDER_REJECTED" ||
+    normRoute === "carton_rejected"
+  ) {
+    return "com.example.gemawin.OPEN_CARTON_REJECTED";
+  }
+
+  if (
+    normAction === "OPEN_ACTIVE_RAFFLE" ||
+    normType === "NEW_RAFFLE" ||
+    normType === "FLASH_RAFFLE" ||
+    normType === "RAFFLE_ACTIVATED" ||
+    normType === "ACTIVE_RAFFLE" ||
+    normType === "AUTOMATIC_RAFFLE" ||
+    normRoute.includes("active_raffle") ||
+    normRoute.includes("sorteo-activo")
+  ) {
+    return "com.example.gemawin.OPEN_ACTIVE_RAFFLE";
+  }
+
+  if (
+    normAction === "OPEN_HOME" ||
+    normType === "HOME" ||
+    normType === "PROMO" ||
+    normType === "GOLDEN_TICKET" ||
+    normType === "PAYMENT_VALIDATED" ||
+    normType === "ORDER_APPROVED" ||
+    normRoute === "home"
+  ) {
+    return "com.example.gemawin.OPEN_HOME";
+  }
+
+  return "com.example.gemawin.OPEN_HOME";
+}
+
+function buildSafeNotificationTag(eventId, type, raffleId) {
+  const raw = String(eventId || `${type || "alert"}_${raffleId || Date.now()}`);
+  const cleaned = raw.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64);
+  return cleaned || `gemawin_${Date.now()}`;
+}
+
+function validateDispatchPayload(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "Cuerpo JSON inválido." };
+  }
+  const title = String(body.title || "🎉 ¡Nuevo Aviso en Gema Win!").trim().slice(0, 140);
+  const messageBody = String(
+    body.body || "Toca aquí para abrir Gema Win y ver las novedades."
+  )
+    .trim()
+    .slice(0, 500);
+  if (!title || !messageBody) {
+    return { ok: false, error: "Los campos 'title' y 'body' son obligatorios." };
+  }
+  const type = String(body.type || "NEW_RAFFLE").trim().slice(0, 64);
+  const action = String(body.action || "").trim().slice(0, 64);
+  const route = String(body.targetScreen || body.route || "home").trim().slice(0, 64);
+  const raffleId = String(body.raffleId || "").trim().slice(0, 128);
+  const raffleTitle = String(body.raffleTitle || title).trim().slice(0, 140);
+  const isFlash = Boolean(body.isFlash);
+  const eventId = String(
+    body.eventId || body.alertId || `${type}_${raffleId || Date.now()}`
+  )
+    .trim()
+    .slice(0, 128);
+  const targetToken = String(body.targetToken || "").trim();
+
+  return {
+    ok: true,
+    data: {
+      title,
+      body: messageBody,
+      type,
+      action,
+      route,
+      raffleId,
+      raffleTitle,
+      isFlash,
+      openEncuesta: Boolean(body.openEncuesta),
+      eventId,
+      targetToken
+    }
+  };
+}
+
+async function sendFcmV1Message(accessToken, target, payload) {
+  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${PROJECT_ID}/messages:send`;
+  const resolvedClickAction = resolveClickAction(payload.action, payload.type, payload.route);
+  const safeTag = buildSafeNotificationTag(payload.eventId, payload.type, payload.raffleId);
+  const openEncuestaFlag =
+    payload.openEncuesta || resolvedClickAction === "com.example.gemawin.OPEN_ENCUESTA";
+
+  const message = {
+    ...target,
+    notification: {
+      title: payload.title,
+      body: payload.body
+    },
+    data: {
+      type: payload.type,
+      action: payload.action || resolvedClickAction.replace("com.example.gemawin.", ""),
+      route: payload.route,
+      targetScreen: payload.route,
+      raffleId: payload.raffleId,
+      raffleTitle: payload.raffleTitle,
+      isFlash: String(payload.isFlash),
+      openEncuesta: String(openEncuestaFlag),
+      eventId: payload.eventId,
+      alertId: payload.eventId,
+      topic: target.topic || GLOBAL_TOPIC,
+      title: payload.title,
+      body: payload.body,
+      click_action: resolvedClickAction
+    },
+    android: {
+      priority: "HIGH",
+      collapse_key: safeTag,
+      ttl: "86400s",
+      notification: {
+        title: payload.title,
+        body: payload.body,
+        channel_id: "rifas_gema_channel",
+        icon: "ic_stat_gemawin",
+        color: "#10B981",
+        sound: "default",
+        default_sound: true,
+        default_vibrate_timings: true,
+        notification_priority: "PRIORITY_MAX",
+        visibility: "PUBLIC",
+        tag: safeTag,
+        click_action: resolvedClickAction
+      }
+    }
+  };
+
+  const resp = await fetch(fcmUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ message })
+  });
+
+  const text = await resp.text();
+  let json = {};
+  try {
+    json = JSON.parse(text);
+  } catch (_) {}
+
+  if (resp.ok) {
+    return { ok: true, name: json.name || "" };
+  }
+
+  const fcmErrorCode =
+    json?.error?.details?.find((d) => d.errorCode)?.errorCode ||
+    json?.error?.status ||
+    "";
+  return {
+    ok: false,
+    status: resp.status,
+    errorCode: fcmErrorCode,
+    message: json?.error?.message || text
+  };
+}
+
+// =========================================================================
+// Rutas HTTP
+// =========================================================================
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "gemawin-external-fcm-v1-relay",
     projectId: PROJECT_ID,
-    vapidConfigured: Boolean(VAPID_PUBLIC_KEY),
+    globalTopic: GLOBAL_TOPIC,
+    serviceAccountConfigured: hasServiceAccountConfigured(),
     adminCount: ADMIN_EMAILS.length
   });
 });
 
-async function handlePushDispatch(req, res) {
+app.post("/api/tokens/register", tokenRateLimiter, requireFirebaseUserAuth, async (req, res) => {
   try {
+    if (!hasServiceAccountConfigured()) {
+      return res.status(503).json({ error: "FIREBASE_SERVICE_ACCOUNT_JSON no configurado." });
+    }
+    const token = String(req.body?.token || "").trim();
+    if (token.length < 20 || token.length > 4096 || /\s/.test(token)) {
+      return res.status(400).json({ error: "Token FCM inválido." });
+    }
+    const platform = String(req.body?.platform || "android").trim().slice(0, 32);
+    const appVersion = String(req.body?.appVersion || "1.0").trim().slice(0, 32);
 
     const accessToken = await getAccessToken();
-    const tokenMap = await collectRegisteredTokens(accessToken);
-    const tokens = Array.from(tokenMap.keys());
-    const payload = req.body || {};
-
-    const topicName = String(payload.topic || "all_users");
-
-    if (tokens.length === 0) {
-      const topicResult = await sendFcmV1Message(
-        accessToken,
-        { topic: topicName },
-        payload
-      );
-      return res.json({
-        mode: "topic",
-        topic: topicName,
-        sentCount: topicResult.ok ? 1 : 0,
-        failureCount: topicResult.ok ? 0 : 1,
-        cleanedCount: 0,
-        invalidTokens: []
-      });
-    }
-
-    let sentCount = 0;
-    let failureCount = 0;
-    const invalidTokens = [];
-
-    for (const token of tokens) {
-      const result = await sendFcmV1Message(accessToken, { token }, payload);
-      if (result.ok) {
-        sentCount++;
-      } else {
-        failureCount++;
-        if (
-          result.errorCode === "UNREGISTERED" ||
-          result.errorCode === "INVALID_ARGUMENT" ||
-          result.status === 404
-        ) {
-          invalidTokens.push(token);
-        }
-      }
-    }
-
-    const cleanedCount = await deleteInvalidTokensFromFirestore(
-      accessToken,
-      invalidTokens,
-      tokenMap
-    );
-
-    if (sentCount === 0) {
-      const topicFallback = await sendFcmV1Message(
-        accessToken,
-        { topic: topicName },
-        payload
-      );
-      if (topicFallback.ok) {
-        sentCount = 1;
-      }
-    }
+    await upsertFcmTokenInFirestore(accessToken, {
+      token,
+      uid: req.firebaseUser.uid,
+      email: req.firebaseUser.email,
+      platform,
+      appVersion
+    });
 
     return res.json({
-      mode: "fcm_http_v1_tokens",
-      totalTokens: tokens.length,
-      sentCount,
-      failureCount,
-      cleanedCount,
-      invalidTokens
+      ok: true,
+      topic: GLOBAL_TOPIC,
+      tokenId: tokenDocId(token)
     });
   } catch (err) {
-    console.error("FCM HTTP v1 relay error:", err);
-    return res.status(500).json({ error: err.message || "Internal error" });
-  }
-}
-
-app.post("/api/push/new-raffle", requireAdminAuth, handlePushDispatch);
-app.post("/api/push/global", requireAdminAuth, handlePushDispatch);
-app.post("/", requireAdminAuth, handlePushDispatch);
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT}`);
-});
+    console.error("Error registrando token FCM:", err);
+    return res.status(500).json({ error: "No se pudo registrar el token FCM."
