@@ -1,34 +1,74 @@
 require("dotenv").config();
 const express = require("express");
 const crypto = require("crypto");
-const { GoogleAuth } = require("google-auth-library");
+const { GoogleAuth, OAuth2Client } = require("google-auth-library");
 
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
 
-const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0774111996").trim();
-const DATABASE_ID = (
-  process.env.FIRESTORE_DATABASE_ID ||
-  "ai-studio-android-rifasgem-80404372-dd69-4643-9d8e-2a4f76d5c133"
-).trim();
-const GLOBAL_TOPIC = "all_users";
-const PUSH_RELAY_SECRET = (process.env.PUSH_RELAY_SECRET || "").trim();
-const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "escobar771@gmail.com")
-  .split(",")
-  .map((e) => e.trim().toLowerCase())
-  .filter(Boolean);
+function sanitizeEnvValue(value) {
+  return String(value || "")
+    .trim()
+    .replace(/^['"]+|['"]+$/g, "")
+    .trim();
+}
 
+const DEFAULT_PROJECT_ID = "gen-lang-client-0774111996";
+const DATABASE_ID =
+  sanitizeEnvValue(process.env.FIRESTORE_DATABASE_ID) ||
+  "ai-studio-android-rifasgem-80404372-dd69-4643-9d8e-2a4f76d5c133";
+const GLOBAL_TOPIC = "all_users";
+const PUSH_RELAY_SECRET = sanitizeEnvValue(process.env.PUSH_RELAY_SECRET);
+const GOOGLE_WEB_CLIENT_ID =
+  sanitizeEnvValue(process.env.GOOGLE_WEB_CLIENT_ID) ||
+  "1084020464392-54f3h4cdlhl31d4npi9ss7hi81c8op2h.apps.googleusercontent.com";
+
+const DEFAULT_ADMIN_EMAILS = ["escobar771@gmail.com", "admin@gemawin.app"];
+const configuredAdminEmails = sanitizeEnvValue(process.env.ADMIN_EMAILS)
+  .split(/[,;\s]+/)
+  .map((e) => sanitizeEnvValue(e).toLowerCase())
+  .filter(Boolean);
+const ADMIN_EMAILS = Array.from(
+  new Set(configuredAdminEmails.length > 0 ? configuredAdminEmails : DEFAULT_ADMIN_EMAILS)
+);
+
+const googleOAuthClient = new OAuth2Client(GOOGLE_WEB_CLIENT_ID);
+
+let cachedServiceAccount = null;
 function hasServiceAccountConfigured() {
-  return Boolean((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim());
+  return Boolean(sanitizeEnvValue(process.env.FIREBASE_SERVICE_ACCOUNT_JSON));
 }
 
 function getServiceAccountCredentials() {
-  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  if (cachedServiceAccount) return cachedServiceAccount;
+  const raw = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
   if (!raw) {
     throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON no está configurado en el servidor.");
   }
-  return JSON.parse(raw);
+  cachedServiceAccount = JSON.parse(raw);
+  return cachedServiceAccount;
+}
+
+function getEffectiveProjectId() {
+  const fromEnv = sanitizeEnvValue(process.env.FIREBASE_PROJECT_ID);
+  if (fromEnv) return fromEnv;
+  try {
+    const creds = getServiceAccountCredentials();
+    if (creds && creds.project_id) return String(creds.project_id).trim();
+  } catch (_) {}
+  return DEFAULT_PROJECT_ID;
+}
+
+function getAllowedProjectIds() {
+  const ids = new Set([DEFAULT_PROJECT_ID]);
+  const fromEnv = sanitizeEnvValue(process.env.FIREBASE_PROJECT_ID);
+  if (fromEnv) ids.add(fromEnv);
+  try {
+    const creds = getServiceAccountCredentials();
+    if (creds && creds.project_id) ids.add(String(creds.project_id).trim());
+  } catch (_) {}
+  return Array.from(ids);
 }
 
 let cachedGoogleAuth = null;
@@ -56,7 +96,8 @@ function tokenDocId(token) {
 }
 
 function firestoreBaseUrl() {
-  return `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+  const projectId = getEffectiveProjectId();
+  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${DATABASE_ID}/documents`;
 }
 
 // =========================================================================
@@ -114,19 +155,19 @@ function markEventDispatched(eventId) {
 }
 
 // =========================================================================
-// Verificación de Firebase Auth ID Token (JWT RS256)
+// Verificación de Firebase Auth ID Token (RS256) y Google OAuth ID Token
 // =========================================================================
 let cachedCerts = { certs: null, expiresAt: 0 };
 
-async function getFirebasePublicCerts() {
-  if (cachedCerts.certs && Date.now() < cachedCerts.expiresAt) {
+async function getFirebasePublicCerts(forceRefresh = false) {
+  if (!forceRefresh && cachedCerts.certs && Date.now() < cachedCerts.expiresAt) {
     return cachedCerts.certs;
   }
   const resp = await fetch(
     "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
   );
   if (!resp.ok) {
-    throw new Error("No se pudieron obtener certificados públicos de Firebase Auth");
+    throw new Error(`No se pudieron obtener certificados públicos de Firebase Auth (${resp.status})`);
   }
   const cacheControl = resp.headers.get("cache-control") || "";
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
@@ -136,54 +177,127 @@ async function getFirebasePublicCerts() {
   return certs;
 }
 
-function verifyFirebaseJwtSignature(idToken, certs) {
+function decodeJwtUnverified(token) {
   try {
-    const parts = idToken.split(".");
+    const parts = token.split(".");
     if (parts.length !== 3) return null;
     const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
     const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-    const certPem = certs[header.kid];
-    if (!certPem || header.alg !== "RS256") return null;
-
-    const verifier = crypto.createVerify("RSA-SHA256");
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    verifier.end();
-    const isValidSig = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
-    if (!isValidSig) return null;
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (
-      payload.aud !== PROJECT_ID ||
-      payload.iss !== `https://securetoken.google.com/${PROJECT_ID}` ||
-      !payload.sub ||
-      Number(payload.exp || 0) <= nowSec
-    ) {
-      return null;
-    }
-    return payload;
+    return { parts, header, payload };
   } catch (_) {
     return null;
   }
 }
 
+async function verifyFirebaseJwtSignature(idToken) {
+  const decoded = decodeJwtUnverified(idToken);
+  if (!decoded) {
+    return { ok: false, detail: "JWT malformed" };
+  }
+  const { parts, header, payload } = decoded;
+  if (header.alg !== "RS256" || !header.kid) {
+    return { ok: false, detail: "Unsupported JWT algorithm or missing kid" };
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    return { ok: false, detail: "Signing key kid not found" };
+  }
+
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${parts[0]}.${parts[1]}`);
+  verifier.end();
+  const isValidSig = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
+  if (!isValidSig) {
+    return { ok: false, detail: "Invalid JWT signature" };
+  }
+
+  const allowedProjects = getAllowedProjectIds();
+  const audValid = allowedProjects.includes(String(payload.aud || "").trim());
+  const issValid = allowedProjects.some(
+    (pid) => String(payload.iss || "").trim() === `https://securetoken.google.com/${pid}`
+  );
+  if (!audValid || !issValid || !payload.sub) {
+    return { ok: false, detail: `Project mismatch (aud=${payload.aud || "none"})` };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Number(payload.exp || 0) <= nowSec - 60) {
+    return { ok: false, detail: "Firebase ID token expired" };
+  }
+
+  return { ok: true, payload };
+}
+
+async function verifyGoogleOAuthIdToken(idToken) {
+  try {
+    const ticket = await googleOAuthClient.verifyIdToken({
+      idToken,
+      audience: GOOGLE_WEB_CLIENT_ID
+    });
+    const payload = ticket.getPayload();
+    if (!payload || !payload.sub) {
+      return { ok: false, detail: "Google token missing payload" };
+    }
+    if (payload.email_verified !== true) {
+      return { ok: false, detail: "Google email is not verified" };
+    }
+    return { ok: true, payload };
+  } catch (err) {
+    return { ok: false, detail: err?.message || "Invalid Google ID token" };
+  }
+}
+
 async function verifyBearerUser(req) {
-  const authHeader = (req.headers.authorization || "").trim();
-  const idToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const authHeader = String(req.headers.authorization || "").trim();
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const idToken = match ? match[1].trim() : "";
   if (!idToken) {
     return { ok: false, status: 401, reason: "Missing Authorization Bearer token" };
   }
-  const certs = await getFirebasePublicCerts();
-  const payloadJson = verifyFirebaseJwtSignature(idToken, certs);
-  if (!payloadJson) {
-    return { ok: false, status: 401, reason: "Invalid or expired Firebase ID token" };
+
+  const unverified = decodeJwtUnverified(idToken);
+  const iss = String(unverified?.payload?.iss || "").trim();
+
+  let verifiedPayload = null;
+  if (iss === "https://accounts.google.com" || iss === "accounts.google.com") {
+    const googleCheck = await verifyGoogleOAuthIdToken(idToken);
+    if (!googleCheck.ok) {
+      console.warn("[AUTH 401] Google ID Token rechazado:", googleCheck.detail);
+      return { ok: false, status: 401, reason: `Invalid Google ID token: ${googleCheck.detail}` };
+    }
+    verifiedPayload = googleCheck.payload;
+  } else {
+    const fbCheck = await verifyFirebaseJwtSignature(idToken);
+    if (!fbCheck.ok) {
+      console.warn("[AUTH 401] Firebase ID Token rechazado:", fbCheck.detail);
+      return { ok: false, status: 401, reason: `Invalid or expired Firebase ID token: ${fbCheck.detail}` };
+    }
+    verifiedPayload = fbCheck.payload;
   }
+
+  const resolvedEmail = String(
+    verifiedPayload.email || verifiedPayload.firebase?.identities?.email?.[0] || ""
+  )
+    .trim()
+    .toLowerCase();
+  const signInProvider = String(verifiedPayload.firebase?.sign_in_provider || "").toLowerCase();
+  const hasGoogleIdentity = Boolean(verifiedPayload.firebase?.identities?.["google.com"]?.length);
+  const emailVerified =
+    verifiedPayload.email_verified === true ||
+    signInProvider === "google.com" ||
+    hasGoogleIdentity;
+
   return {
     ok: true,
-    uid: String(payloadJson.sub || "").trim(),
-    email: String(payloadJson.email || "").trim().toLowerCase(),
-    emailVerified:
-      payloadJson.email_verified === true ||
-      String(payloadJson.firebase?.sign_in_provider || "").toLowerCase() === "google.com"
+    uid: String(verifiedPayload.sub || "").trim(),
+    email: resolvedEmail,
+    emailVerified
   };
 }
 
@@ -197,7 +311,7 @@ function timingSafeSecretEquals(provided, expected) {
 
 async function requireAdminAuth(req, res, next) {
   try {
-    const secretHeader = (req.headers["x-push-secret"] || "").trim();
+    const secretHeader = String(req.headers["x-push-secret"] || "").trim();
     if (PUSH_RELAY_SECRET && timingSafeSecretEquals(secretHeader, PUSH_RELAY_SECRET)) {
       req.adminUser = { authorized: true, method: "secret" };
       return next();
@@ -212,9 +326,19 @@ async function requireAdminAuth(req, res, next) {
       userCheck.emailVerified &&
       ADMIN_EMAILS.includes(userCheck.email);
     if (!isAdmin) {
-      return res.status(403).json({ error: "Admin privileges required" });
+      console.warn(
+        `[AUTH 403] Acceso admin denegado para email='${userCheck.email || "empty"}' verified=${userCheck.emailVerified}`
+      );
+      return res.status(403).json({
+        error: "Admin privileges required for this account"
+      });
     }
-    req.adminUser = { authorized: true, method: "firebase_jwt", email: userCheck.email, uid: userCheck.uid };
+    req.adminUser = {
+      authorized: true,
+      method: "bearer_jwt",
+      email: userCheck.email,
+      uid: userCheck.uid
+    };
     return next();
   } catch (err) {
     console.error("Admin auth error:", err);
@@ -232,7 +356,7 @@ async function requireFirebaseUserAuth(req, res, next) {
     return next();
   } catch (err) {
     console.error("User auth error:", err);
-    return res.status(401).json({ error: "Failed to verify Firebase ID token" });
+    return res.status(401).json({ error: "Failed to verify user token" });
   }
 }
 
@@ -501,7 +625,8 @@ function validateDispatchPayload(body) {
 }
 
 async function sendFcmV1Message(accessToken, target, payload) {
-  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${PROJECT_ID}/messages:send`;
+  const projectId = getEffectiveProjectId();
+  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
   const resolvedClickAction = resolveClickAction(payload.action, payload.type, payload.route);
   const safeTag = buildSafeNotificationTag(payload.eventId, payload.type, payload.raffleId);
   const openEncuestaFlag =
@@ -530,7 +655,7 @@ async function sendFcmV1Message(accessToken, target, payload) {
       click_action: resolvedClickAction
     },
     android: {
-      priority: "HIGH",
+      priority: "high",
       collapse_key: safeTag,
       ttl: "86400s",
       notification: {
@@ -539,7 +664,6 @@ async function sendFcmV1Message(accessToken, target, payload) {
         channel_id: "rifas_gema_channel",
         icon: "ic_stat_gemawin",
         color: "#10B981",
-        sound: "default",
         default_sound: true,
         default_vibrate_timings: true,
         notification_priority: "PRIORITY_MAX",
@@ -588,7 +712,7 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "gemawin-external-fcm-v1-relay",
-    projectId: PROJECT_ID,
+    projectId: getEffectiveProjectId(),
     globalTopic: GLOBAL_TOPIC,
     serviceAccountConfigured: hasServiceAccountConfigured(),
     adminCount: ADMIN_EMAILS.length
@@ -623,6 +747,27 @@ app.post("/api/tokens/register", tokenRateLimiter, requireFirebaseUserAuth, asyn
     });
   } catch (err) {
     console.error("Error registrando token FCM:", err);
+    return res.status(500).json({ error: "No se pudo registrar el token FCM." });
+  }
+});
+
+app.post("/api/tokens/unregister", tokenRateLimiter, requireFirebaseUserAuth, async (req, res) => {
+  try {
+    if (!hasServiceAccountConfigured()) {
+      return res.status(503).json({ error: "FIREBASE_SERVICE_ACCOUNT_JSON no configurado." });
+    }
+    const token = String(req.body?.token || "").trim();
+    if (token.length < 20 || token.length > 4096) {
+      return res.status(400).json({ error: "Token FCM inválido." });
+    }
+    const accessToken = await getAccessToken();
+    await deleteFcmTokenFromFirestore(accessToken, {
+      token,
+      uid: req.firebaseUser.uid
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Error eliminando token FCM:", err);
     return res.status(500).json({ error: "No se pudo eliminar el token FCM." });
   }
 });
@@ -649,6 +794,7 @@ async function handlePushDispatch(req, res) {
         payload
       );
       if (!directResult.ok) {
+        console.error("[FCM DIRECT ERROR]", directResult);
         return res.status(directResult.status || 502).json({
           mode: "single_token",
           sentCount: 0,
@@ -685,6 +831,7 @@ async function handlePushDispatch(req, res) {
     );
 
     if (!topicResult.ok) {
+      console.error("[FCM TOPIC ERROR]", topicResult);
       return res.status(topicResult.status || 502).json({
         mode: "fcm_http_v1_single_topic",
         topic: GLOBAL_TOPIC,
@@ -697,6 +844,9 @@ async function handlePushDispatch(req, res) {
     }
 
     markEventDispatched(payload.eventId);
+    console.info(
+      `[FCM TOPIC OK] topic=${GLOBAL_TOPIC} eventId=${payload.eventId} messageId=${topicResult.name}`
+    );
 
     return res.json({
       mode: "fcm_http_v1_single_topic",
@@ -720,5 +870,7 @@ app.post("/", pushRateLimiter, requireAdminAuth, handlePushDispatch);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT} (tópico único: ${GLOBAL_TOPIC})`);
+  console.log(
+    `Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT} (projectId: ${getEffectiveProjectId()}, tópico único: ${GLOBAL_TOPIC})`
+  );
 });
