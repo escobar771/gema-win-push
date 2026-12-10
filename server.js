@@ -19,6 +19,7 @@ const DATABASE_ID =
   sanitizeEnvValue(process.env.FIRESTORE_DATABASE_ID) ||
   "ai-studio-android-rifasgem-80404372-dd69-4643-9d8e-2a4f76d5c133";
 const GLOBAL_TOPIC = "all_users";
+const ADMIN_ALERTS_TOPIC = "admin_alerts";
 const PUSH_RELAY_SECRET = sanitizeEnvValue(process.env.PUSH_RELAY_SECRET);
 const GOOGLE_WEB_CLIENT_ID =
   sanitizeEnvValue(process.env.GOOGLE_WEB_CLIENT_ID) ||
@@ -321,10 +322,17 @@ async function requireAdminAuth(req, res, next) {
     if (!userCheck.ok) {
       return res.status(userCheck.status).json({ error: userCheck.reason });
     }
-    const isAdmin =
+    let isAdmin =
       Boolean(userCheck.email) &&
       userCheck.emailVerified &&
       ADMIN_EMAILS.includes(userCheck.email);
+    if (!isAdmin && userCheck.email && userCheck.emailVerified && hasServiceAccountConfigured()) {
+      try {
+        const accessToken = await getAccessToken();
+        const configuredAdmins = await getConfiguredAdminEmails(accessToken);
+        isAdmin = configuredAdmins.includes(userCheck.email);
+      } catch (_) {}
+    }
     if (!isAdmin) {
       console.warn(
         `[AUTH 403] Acceso admin denegado para email='${userCheck.email || "empty"}' verified=${userCheck.emailVerified}`
@@ -346,6 +354,77 @@ async function requireAdminAuth(req, res, next) {
   }
 }
 
+async function verifyFirestoreDocExists(accessToken, collectionName, docId) {
+  const cleanId = String(docId || "").trim();
+  if (!cleanId) return false;
+  try {
+    const resp = await fetch(
+      `${firestoreBaseUrl()}/${encodeURIComponent(collectionName)}/${encodeURIComponent(cleanId)}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    return resp.ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function requireNotifyAdminAuth(req, res, next) {
+  try {
+    const authHeader = String(req.headers.authorization || "").trim();
+    if (/^Bearer\s+.+$/i.test(authHeader)) {
+      const userCheck = await verifyBearerUser(req);
+      if (userCheck.ok) {
+        req.firebaseUser = userCheck;
+        return next();
+      }
+    }
+
+    const secretHeader = String(req.headers["x-push-secret"] || "").trim();
+    if (PUSH_RELAY_SECRET && timingSafeSecretEquals(secretHeader, PUSH_RELAY_SECRET)) {
+      req.firebaseUser = { ok: true, uid: "relay_secret", email: "", emailVerified: true };
+      return next();
+    }
+
+    if (hasServiceAccountConfigured()) {
+      const body = req.body || {};
+      const orderId = body.orderId != null ? String(body.orderId).trim() : "";
+      const alertId = String(body.alertId || body.eventId || "").trim();
+      const testimonialDocId = alertId.startsWith("admin_testimonial_")
+        ? alertId.slice("admin_testimonial_".length)
+        : "";
+      const helpRequestDocId = alertId.startsWith("admin_request_")
+        ? alertId.slice("admin_request_".length)
+        : "";
+
+      const accessToken = await getAccessToken();
+      const isValidOrder = orderId
+        ? await verifyFirestoreDocExists(accessToken, "admin_orders", orderId)
+        : false;
+      const isValidTestimonial = testimonialDocId
+        ? await verifyFirestoreDocExists(accessToken, "admin_testimonials", testimonialDocId)
+        : false;
+      const isValidHelp = helpRequestDocId
+        ? await verifyFirestoreDocExists(accessToken, "admin_requests", helpRequestDocId)
+        : false;
+
+      if (isValidOrder || isValidTestimonial || isValidHelp) {
+        req.firebaseUser = {
+          ok: true,
+          uid: String(body.senderUid || "firestore_verified").trim(),
+          email: String(body.senderEmail || "").trim().toLowerCase(),
+          emailVerified: true
+        };
+        return next();
+      }
+    }
+
+    return res.status(401).json({ error: "Missing or invalid Authorization for notify-admin" });
+  } catch (err) {
+    console.error("Notify admin auth error:", err);
+    return res.status(401).json({ error: "Failed to verify notify-admin authorization" });
+  }
+}
+
 async function requireFirebaseUserAuth(req, res, next) {
   try {
     const userCheck = await verifyBearerUser(req);
@@ -361,23 +440,81 @@ async function requireFirebaseUserAuth(req, res, next) {
 }
 
 // =========================================================================
-// Registro Autenticado de Tokens FCM en Firestore desde el Backend
+// Registro Autenticado de Tokens FCM en Firestore + Tópicos desde Backend
 // =========================================================================
-async function upsertFcmTokenInFirestore(accessToken, { token, uid, email, platform, appVersion }) {
+function emailToDocId(email) {
+  return String(email || "").trim().toLowerCase().replace(/\./g, "_");
+}
+
+async function getConfiguredAdminEmails(accessToken) {
+  const admins = new Set(ADMIN_EMAILS);
+  try {
+    const cfgUrl = `${firestoreBaseUrl()}/config/main_config`;
+    const resp = await fetch(cfgUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      const rawList = String(json?.fields?.adminUsersList?.stringValue || "");
+      rawList
+        .split(/[,;\s]+/)
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean)
+        .forEach((e) => admins.add(e));
+    }
+  } catch (_) {}
+  return Array.from(admins);
+}
+
+async function updateTokenTopicSubscription(accessToken, token, topic, subscribe = true) {
+  if (!token || !topic) return false;
+  const endpoint = subscribe
+    ? "https://iid.googleapis.com/iid/v1:batchAdd"
+    : "https://iid.googleapis.com/iid/v1:batchRemove";
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        access_token_auth: "true",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        to: `/topics/${topic}`,
+        registration_tokens: [token]
+      })
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => "");
+      console.warn(
+        `[FCM TOPIC SUB WARN] topic=${topic} subscribe=${subscribe} status=${resp.status} body=${errBody.slice(0, 160)}`
+      );
+    }
+    return resp.ok;
+  } catch (err) {
+    console.warn(`[FCM TOPIC SUB ERROR] topic=${topic}: ${err?.message || err}`);
+    return false;
+  }
+}
+
+async function upsertFcmTokenInFirestore(accessToken, { token, uid, email, platform, appVersion, isAdmin }) {
   const hashId = tokenDocId(token);
   const nowIso = new Date().toISOString();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const topics = isAdmin ? [GLOBAL_TOPIC, ADMIN_ALERTS_TOPIC] : [GLOBAL_TOPIC];
 
   const fcmDocUrl = `${firestoreBaseUrl()}/fcm_tokens/${hashId}`;
   const fcmDocBody = {
     fields: {
       token: { stringValue: token },
       uid: { stringValue: uid },
-      email: { stringValue: email },
+      email: { stringValue: cleanEmail },
       platform: { stringValue: platform },
       appVersion: { stringValue: appVersion },
       active: { booleanValue: true },
+      isAdmin: { booleanValue: Boolean(isAdmin) },
       topic: { stringValue: GLOBAL_TOPIC },
-      topics: { arrayValue: { values: [{ stringValue: GLOBAL_TOPIC }] } },
+      topics: { arrayValue: { values: topics.map((t) => ({ stringValue: t })) } },
       updatedAtIso: { stringValue: nowIso }
     }
   };
@@ -390,52 +527,61 @@ async function upsertFcmTokenInFirestore(accessToken, { token, uid, email, platf
     body: JSON.stringify(fcmDocBody)
   });
 
-  if (uid) {
-    const userDocUrl =
-      `${firestoreBaseUrl()}/users/${encodeURIComponent(uid)}` +
-      `?updateMask.fieldPaths=fcmToken&updateMask.fieldPaths=fcmPlatform&updateMask.fieldPaths=fcmUpdatedAtIso`;
-    await fetch(userDocUrl, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        fields: {
-          fcmToken: { stringValue: token },
-          fcmPlatform: { stringValue: platform },
-          fcmUpdatedAtIso: { stringValue: nowIso }
-        }
-      })
-    });
+  const userDocIds = Array.from(
+    new Set([uid, emailToDocId(cleanEmail)].filter((v) => Boolean(v && v.trim())))
+  );
 
-    const userTokenSubUrl = `${firestoreBaseUrl()}/usuarios/${encodeURIComponent(uid)}/fcmTokens/${hashId}`;
-    await fetch(userTokenSubUrl, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        fields: {
-          token: { stringValue: token },
-          uid: { stringValue: uid },
-          email: { stringValue: email },
-          platform: { stringValue: platform },
-          active: { booleanValue: true },
-          updatedAtIso: { stringValue: nowIso }
-        }
-      })
-    });
-  }
+  await Promise.all(
+    userDocIds.map(async (docId) => {
+      const userDocUrl =
+        `${firestoreBaseUrl()}/users/${encodeURIComponent(docId)}` +
+        `?updateMask.fieldPaths=fcmToken&updateMask.fieldPaths=fcmPlatform&updateMask.fieldPaths=fcmUpdatedAtIso`;
+      await fetch(userDocUrl, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          fields: {
+            fcmToken: { stringValue: token },
+            fcmPlatform: { stringValue: platform },
+            fcmUpdatedAtIso: { stringValue: nowIso }
+          }
+        })
+      }).catch(() => null);
+
+      const userTokenSubUrl = `${firestoreBaseUrl()}/usuarios/${encodeURIComponent(docId)}/fcmTokens/${hashId}`;
+      await fetch(userTokenSubUrl, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          fields: {
+            token: { stringValue: token },
+            uid: { stringValue: docId },
+            email: { stringValue: cleanEmail },
+            platform: { stringValue: platform },
+            active: { booleanValue: true },
+            updatedAtIso: { stringValue: nowIso }
+          }
+        })
+      }).catch(() => null);
+    })
+  );
 }
 
-async function deleteFcmTokenFromFirestore(accessToken, { token, uid }) {
+async function deleteFcmTokenFromFirestore(accessToken, { token, uid, email }) {
   const hashId = tokenDocId(token);
   const urls = [`${firestoreBaseUrl()}/fcm_tokens/${hashId}`];
-  if (uid) {
-    urls.push(`${firestoreBaseUrl()}/usuarios/${encodeURIComponent(uid)}/fcmTokens/${hashId}`);
-  }
+  const userDocIds = Array.from(
+    new Set([uid, emailToDocId(email)].filter((v) => Boolean(v && v.trim())))
+  );
+  userDocIds.forEach((docId) => {
+    urls.push(`${firestoreBaseUrl()}/usuarios/${encodeURIComponent(docId)}/fcmTokens/${hashId}`);
+  });
   await Promise.all(
     urls.map((url) =>
       fetch(url, {
@@ -444,6 +590,203 @@ async function deleteFcmTokenFromFirestore(accessToken, { token, uid }) {
       }).catch(() => null)
     )
   );
+}
+
+async function runFirestoreStructuredQuery(accessToken, structuredQuery) {
+  const resp = await fetch(`${firestoreBaseUrl()}:runQuery`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ structuredQuery })
+  });
+  if (!resp.ok) return [];
+  const rows = await resp.json().catch(() => []);
+  return Array.isArray(rows) ? rows.filter((r) => r && r.document) : [];
+}
+
+function extractTokensFromUserDocFields(fields, tokenSet) {
+  if (!fields) return;
+  const single = String(fields.fcmToken?.stringValue || "").trim();
+  if (single.length >= 20) tokenSet.add(single);
+  const arr = fields.fcmTokens?.arrayValue?.values;
+  if (Array.isArray(arr)) {
+    arr.forEach((v) => {
+      const t = String(v?.stringValue || "").trim();
+      if (t.length >= 20) tokenSet.add(t);
+    });
+  }
+}
+
+async function resolveAdminTokensFromFirestore(accessToken) {
+  const tokenSet = new Set();
+  const adminEmails = await getConfiguredAdminEmails(accessToken);
+
+  const queries = [
+    runFirestoreStructuredQuery(accessToken, {
+      from: [{ collectionId: "fcm_tokens" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "isAdmin" },
+          op: "EQUAL",
+          value: { booleanValue: true }
+        }
+      }
+    }),
+    runFirestoreStructuredQuery(accessToken, {
+      from: [{ collectionId: "users" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "role" },
+          op: "EQUAL",
+          value: { stringValue: "admin" }
+        }
+      }
+    })
+  ];
+
+  if (adminEmails.length > 0) {
+    queries.push(
+      runFirestoreStructuredQuery(accessToken, {
+        from: [{ collectionId: "fcm_tokens" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "email" },
+            op: "IN",
+            value: { arrayValue: { values: adminEmails.slice(0, 30).map((e) => ({ stringValue: e })) } }
+          }
+        }
+      }),
+      runFirestoreStructuredQuery(accessToken, {
+        from: [{ collectionId: "users" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "email" },
+            op: "IN",
+            value: { arrayValue: { values: adminEmails.slice(0, 30).map((e) => ({ stringValue: e })) } }
+          }
+        }
+      })
+    );
+  }
+
+  const results = await Promise.all(queries);
+  results.flat().forEach((row) => {
+    const fields = row.document?.fields;
+    if (!fields) return;
+    if (fields.active?.booleanValue === false) return;
+    const tok = String(fields.token?.stringValue || "").trim();
+    if (tok.length >= 20) tokenSet.add(tok);
+    extractTokensFromUserDocFields(fields, tokenSet);
+  });
+
+  await Promise.all(
+    adminEmails.map(async (email) => {
+      const docId = emailToDocId(email);
+      if (!docId) return;
+      try {
+        const resp = await fetch(`${firestoreBaseUrl()}/users/${encodeURIComponent(docId)}`, {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        if (resp.ok) {
+          const doc = await resp.json();
+          extractTokensFromUserDocFields(doc?.fields, tokenSet);
+        }
+      } catch (_) {}
+    })
+  );
+
+  return Array.from(tokenSet);
+}
+
+async function resolveUserTokensFromFirestore(accessToken, { targetEmail, targetUserId }) {
+  const tokenSet = new Set();
+  const cleanEmail = String(targetEmail || "").trim().toLowerCase();
+  const cleanUid = String(targetUserId || "").trim();
+  const queries = [];
+
+  if (cleanEmail) {
+    queries.push(
+      runFirestoreStructuredQuery(accessToken, {
+        from: [{ collectionId: "fcm_tokens" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "email" },
+            op: "EQUAL",
+            value: { stringValue: cleanEmail }
+          }
+        }
+      }),
+      runFirestoreStructuredQuery(accessToken, {
+        from: [{ collectionId: "users" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "email" },
+            op: "EQUAL",
+            value: { stringValue: cleanEmail }
+          }
+        }
+      })
+    );
+  }
+  if (cleanUid && cleanUid !== "anonymous_user") {
+    queries.push(
+      runFirestoreStructuredQuery(accessToken, {
+        from: [{ collectionId: "fcm_tokens" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "uid" },
+            op: "EQUAL",
+            value: { stringValue: cleanUid }
+          }
+        }
+      })
+    );
+  }
+
+  const results = await Promise.all(queries);
+  results.flat().forEach((row) => {
+    const fields = row.document?.fields;
+    if (!fields) return;
+    if (fields.active?.booleanValue === false) return;
+    const tok = String(fields.token?.stringValue || "").trim();
+    if (tok.length >= 20) tokenSet.add(tok);
+    extractTokensFromUserDocFields(fields, tokenSet);
+  });
+
+  const docIds = Array.from(
+    new Set([cleanUid, emailToDocId(cleanEmail)].filter((v) => Boolean(v && v !== "anonymous_user")))
+  );
+  await Promise.all(
+    docIds.map(async (docId) => {
+      try {
+        const userResp = await fetch(`${firestoreBaseUrl()}/users/${encodeURIComponent(docId)}`, {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        if (userResp.ok) {
+          const doc = await userResp.json();
+          extractTokensFromUserDocFields(doc?.fields, tokenSet);
+        }
+      } catch (_) {}
+      try {
+        const subResp = await fetch(
+          `${firestoreBaseUrl()}/usuarios/${encodeURIComponent(docId)}/fcmTokens?pageSize=20`,
+          { headers: { Authorization: `Bearer ${accessToken}` } }
+        );
+        if (subResp.ok) {
+          const listJson = await subResp.json();
+          (listJson?.documents || []).forEach((d) => {
+            if (d?.fields?.active?.booleanValue === false) return;
+            const t = String(d?.fields?.token?.stringValue || "").trim();
+            if (t.length >= 20) tokenSet.add(t);
+          });
+        }
+      } catch (_) {}
+    })
+  );
+
+  return Array.from(tokenSet);
 }
 
 // =========================================================================
@@ -547,6 +890,18 @@ function resolveClickAction(action, type, route) {
   }
 
   if (
+    normAction === "OPEN_REFERIDOS" ||
+    normType === "GEM_RAFFLE" ||
+    normType === "GEMAS" ||
+    normType === "REFERIDOS" ||
+    normRoute === "referidos" ||
+    normRoute === "gemas" ||
+    normRoute === "gem_raffle"
+  ) {
+    return "com.example.gemawin.OPEN_REFERIDOS";
+  }
+
+  if (
     normAction === "OPEN_ACTIVE_RAFFLE" ||
     normType === "NEW_RAFFLE" ||
     normType === "FLASH_RAFFLE" ||
@@ -566,6 +921,9 @@ function resolveClickAction(action, type, route) {
     normType === "GOLDEN_TICKET" ||
     normType === "PAYMENT_VALIDATED" ||
     normType === "ORDER_APPROVED" ||
+    normType === "SOLD_OUT_ADMIN" ||
+    normType === "NEW_HELP_REQUEST" ||
+    normType === "ADMIN_REQUEST" ||
     normRoute === "home"
   ) {
     return "com.example.gemawin.OPEN_HOME";
@@ -605,6 +963,13 @@ function validateDispatchPayload(body) {
     .trim()
     .slice(0, 128);
   const targetToken = String(body.targetToken || "").trim();
+  const targetEmail = String(body.targetEmail || "").trim().toLowerCase();
+  const targetUserId = String(body.targetUserId || "").trim();
+  const rawTopic = String(body.topic || GLOBAL_TOPIC).trim();
+  const topic =
+    rawTopic === ADMIN_ALERTS_TOPIC || rawTopic === GLOBAL_TOPIC
+      ? rawTopic
+      : GLOBAL_TOPIC;
 
   return {
     ok: true,
@@ -619,7 +984,19 @@ function validateDispatchPayload(body) {
       isFlash,
       openEncuesta: Boolean(body.openEncuesta),
       eventId,
-      targetToken
+      topic,
+      targetToken,
+      targetEmail,
+      targetUserId,
+      orderId: body.orderId != null ? String(body.orderId).trim() : "",
+      rejectionMessage: String(body.rejectionMessage || "").trim().slice(0, 400),
+      winningNumber: String(body.winningNumber || "").trim().slice(0, 32),
+      winnerName: String(body.winnerName || "").trim().slice(0, 120),
+      prize: String(body.prize || "").trim().slice(0, 140),
+      place: body.place != null ? String(body.place).trim() : "",
+      drawDate: String(body.drawDate || "").trim().slice(0, 64),
+      customerName: String(body.customerName || "").trim().slice(0, 120),
+      numbers: String(body.numbers || "").trim().slice(0, 200)
     }
   };
 }
@@ -632,30 +1009,41 @@ async function sendFcmV1Message(accessToken, target, payload) {
   const openEncuestaFlag =
     payload.openEncuesta || resolvedClickAction === "com.example.gemawin.OPEN_ENCUESTA";
 
+  const dataPayload = {
+    type: String(payload.type || ""),
+    action: String(payload.action || resolvedClickAction.replace("com.example.gemawin.", "")),
+    route: String(payload.route || "home"),
+    targetScreen: String(payload.route || "home"),
+    raffleId: String(payload.raffleId || ""),
+    raffleTitle: String(payload.raffleTitle || ""),
+    isFlash: String(Boolean(payload.isFlash)),
+    openEncuesta: String(Boolean(openEncuestaFlag)),
+    eventId: String(payload.eventId || ""),
+    alertId: String(payload.eventId || ""),
+    topic: String(target.topic || GLOBAL_TOPIC),
+    title: String(payload.title || ""),
+    body: String(payload.body || ""),
+    click_action: String(resolvedClickAction)
+  };
+  if (payload.orderId) dataPayload.orderId = String(payload.orderId);
+  if (payload.rejectionMessage) dataPayload.rejectionMessage = String(payload.rejectionMessage);
+  if (payload.winningNumber) dataPayload.winningNumber = String(payload.winningNumber);
+  if (payload.winnerName) dataPayload.winnerName = String(payload.winnerName);
+  if (payload.prize) dataPayload.prize = String(payload.prize);
+  if (payload.place) dataPayload.place = String(payload.place);
+  if (payload.drawDate) dataPayload.drawDate = String(payload.drawDate);
+  if (payload.customerName) dataPayload.customerName = String(payload.customerName);
+  if (payload.numbers) dataPayload.numbers = String(payload.numbers);
+
   const message = {
     ...target,
     notification: {
       title: payload.title,
       body: payload.body
     },
-    data: {
-      type: payload.type,
-      action: payload.action || resolvedClickAction.replace("com.example.gemawin.", ""),
-      route: payload.route,
-      targetScreen: payload.route,
-      raffleId: payload.raffleId,
-      raffleTitle: payload.raffleTitle,
-      isFlash: String(payload.isFlash),
-      openEncuesta: String(openEncuestaFlag),
-      eventId: payload.eventId,
-      alertId: payload.eventId,
-      topic: target.topic || GLOBAL_TOPIC,
-      title: payload.title,
-      body: payload.body,
-      click_action: resolvedClickAction
-    },
+    data: dataPayload,
     android: {
-      priority: "high",
+      priority: "HIGH",
       collapse_key: safeTag,
       ttl: "86400s",
       notification: {
@@ -732,17 +1120,30 @@ app.post("/api/tokens/register", tokenRateLimiter, requireFirebaseUserAuth, asyn
     const appVersion = String(req.body?.appVersion || "1.0").trim().slice(0, 32);
 
     const accessToken = await getAccessToken();
+    const configuredAdmins = await getConfiguredAdminEmails(accessToken);
+    const cleanEmail = String(req.firebaseUser.email || "").trim().toLowerCase();
+    const isAdminUser = Boolean(
+      cleanEmail && req.firebaseUser.emailVerified && configuredAdmins.includes(cleanEmail)
+    );
+
     await upsertFcmTokenInFirestore(accessToken, {
       token,
       uid: req.firebaseUser.uid,
-      email: req.firebaseUser.email,
+      email: cleanEmail,
       platform,
-      appVersion
+      appVersion,
+      isAdmin: isAdminUser
     });
+
+    await Promise.all([
+      updateTokenTopicSubscription(accessToken, token, GLOBAL_TOPIC, true),
+      updateTokenTopicSubscription(accessToken, token, ADMIN_ALERTS_TOPIC, isAdminUser)
+    ]);
 
     return res.json({
       ok: true,
       topic: GLOBAL_TOPIC,
+      adminTopicSubscribed: isAdminUser,
       tokenId: tokenDocId(token)
     });
   } catch (err) {
@@ -761,16 +1162,138 @@ app.post("/api/tokens/unregister", tokenRateLimiter, requireFirebaseUserAuth, as
       return res.status(400).json({ error: "Token FCM inválido." });
     }
     const accessToken = await getAccessToken();
-    await deleteFcmTokenFromFirestore(accessToken, {
-      token,
-      uid: req.firebaseUser.uid
-    });
+    await Promise.all([
+      deleteFcmTokenFromFirestore(accessToken, {
+        token,
+        uid: req.firebaseUser.uid,
+        email: req.firebaseUser.email
+      }),
+      updateTokenTopicSubscription(accessToken, token, ADMIN_ALERTS_TOPIC, false)
+    ]);
     return res.json({ ok: true });
   } catch (err) {
     console.error("Error eliminando token FCM:", err);
     return res.status(500).json({ error: "No se pudo eliminar el token FCM." });
   }
 });
+
+async function sendToTokenList(accessToken, tokens, payload) {
+  const uniqueTokens = Array.from(
+    new Set(tokens.map((t) => String(t || "").trim()).filter((t) => t.length >= 20))
+  );
+  const invalidTokens = [];
+  let sentCount = 0;
+  let failureCount = 0;
+  let lastError = "";
+  let firstMessageId = "";
+
+  await Promise.all(
+    uniqueTokens.map(async (tok) => {
+      const result = await sendFcmV1Message(accessToken, { token: tok }, payload);
+      if (result.ok) {
+        sentCount += 1;
+        if (!firstMessageId && result.name) firstMessageId = result.name;
+      } else {
+        failureCount += 1;
+        lastError = result.message || result.errorCode || "FCM token send error";
+        if (result.errorCode === "UNREGISTERED" || result.errorCode === "INVALID_ARGUMENT") {
+          invalidTokens.push(tok);
+          await deleteFcmTokenFromFirestore(accessToken, { token: tok, uid: "" }).catch(() => null);
+        }
+      }
+    })
+  );
+
+  return {
+    totalTargets: uniqueTokens.length,
+    sentCount,
+    failureCount,
+    invalidTokens,
+    messageId: firstMessageId,
+    lastError
+  };
+}
+
+const ALLOWED_ADMIN_NOTIFY_TYPES = new Set([
+  "NEW_ORDER",
+  "NEW_PAYMENT",
+  "PENDING_PAYMENT",
+  "ORDER_CREATED",
+  "ADMIN_PAGOS",
+  "NEW_TESTIMONIAL",
+  "PENDING_TESTIMONIAL",
+  "ADMIN_TESTIMONIOS",
+  "NEW_HELP_REQUEST",
+  "ADMIN_REQUEST",
+  "SOLD_OUT_ADMIN"
+]);
+
+async function handleNotifyAdmin(req, res) {
+  try {
+    if (!hasServiceAccountConfigured()) {
+      return res.status(503).json({ error: "FIREBASE_SERVICE_ACCOUNT_JSON no configurado." });
+    }
+    const validation = validateDispatchPayload(req.body);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
+    }
+    const payload = validation.data;
+    const normType = String(payload.type || "").trim().toUpperCase();
+    if (!ALLOWED_ADMIN_NOTIFY_TYPES.has(normType)) {
+      return res.status(403).json({ error: "Tipo de notificación administrativa no permitido." });
+    }
+    if (isEventRecentlyDispatched(payload.eventId)) {
+      return res.json({
+        mode: "admin_targeted",
+        eventId: payload.eventId,
+        deduplicated: true,
+        sentCount: 0,
+        failureCount: 0
+      });
+    }
+
+    const accessToken = await getAccessToken();
+    const adminPayload = { ...payload, topic: ADMIN_ALERTS_TOPIC };
+    const [adminTokens, topicResult] = await Promise.all([
+      resolveAdminTokensFromFirestore(accessToken),
+      sendFcmV1Message(accessToken, { topic: ADMIN_ALERTS_TOPIC }, adminPayload)
+    ]);
+
+    const batchRes =
+      adminTokens.length > 0
+        ? await sendToTokenList(accessToken, adminTokens, adminPayload)
+        : { totalTargets: 0, sentCount: 0, failureCount: 0, invalidTokens: [], messageId: "", lastError: "" };
+
+    if (topicResult.ok || batchRes.sentCount > 0) {
+      markEventDispatched(payload.eventId);
+      console.info(
+        `[FCM ADMIN OK] type=${normType} eventId=${payload.eventId} topicOk=${topicResult.ok} tokensSent=${batchRes.sentCount}/${batchRes.totalTargets}`
+      );
+      return res.json({
+        mode: "admin_topic_and_tokens",
+        topic: ADMIN_ALERTS_TOPIC,
+        topicOk: topicResult.ok,
+        eventId: payload.eventId,
+        messageId: topicResult.name || batchRes.messageId || "",
+        ...batchRes
+      });
+    }
+
+    console.error("[FCM ADMIN ERROR]", { topicResult, batchRes });
+    return res.status(topicResult.status || 502).json({
+      mode: "admin_topic_and_tokens",
+      topic: ADMIN_ALERTS_TOPIC,
+      eventId: payload.eventId,
+      sentCount: 0,
+      failureCount: Math.max(1, batchRes.failureCount),
+      errorCode: topicResult.errorCode || "",
+      error: topicResult.message || batchRes.lastError || "Error enviando push admin"
+    });
+  } catch (err) {
+    console.error("Admin push relay error:", err);
+    return res.status(500).json({ error: err.message || "Internal error" });
+  }
+}
 
 async function handlePushDispatch(req, res) {
   try {
@@ -786,7 +1309,7 @@ async function handlePushDispatch(req, res) {
     const payload = validation.data;
     const accessToken = await getAccessToken();
 
-    // Envío directo a un dispositivo específico (ej. ganador o pago)
+    // 1. Envío directo por token explícito
     if (payload.targetToken) {
       const directResult = await sendFcmV1Message(
         accessToken,
@@ -794,6 +1317,9 @@ async function handlePushDispatch(req, res) {
         payload
       );
       if (!directResult.ok) {
+        if (directResult.errorCode === "UNREGISTERED" || directResult.errorCode === "INVALID_ARGUMENT") {
+          await deleteFcmTokenFromFirestore(accessToken, { token: payload.targetToken, uid: "" }).catch(() => null);
+        }
         console.error("[FCM DIRECT ERROR]", directResult);
         return res.status(directResult.status || 502).json({
           mode: "single_token",
@@ -811,11 +1337,52 @@ async function handlePushDispatch(req, res) {
       });
     }
 
-    // Deduplicación en servidor para difusión global
+    // 2. Envío directo a un usuario específico (email / userId) resolviendo sus tokens en Firestore
+    if (payload.targetEmail || payload.targetUserId) {
+      if (isEventRecentlyDispatched(payload.eventId)) {
+        return res.json({
+          mode: "direct_user_tokens",
+          eventId: payload.eventId,
+          deduplicated: true,
+          sentCount: 0,
+          failureCount: 0
+        });
+      }
+      const userTokens = await resolveUserTokensFromFirestore(accessToken, {
+        targetEmail: payload.targetEmail,
+        targetUserId: payload.targetUserId
+      });
+      if (userTokens.length === 0) {
+        return res.json({
+          mode: "direct_user_tokens",
+          eventId: payload.eventId,
+          sentCount: 0,
+          failureCount: 0,
+          invalidTokens: [],
+          note: "Usuario sin tokens FCM registrados"
+        });
+      }
+      const batchRes = await sendToTokenList(accessToken, userTokens, payload);
+      if (batchRes.sentCount > 0) {
+        markEventDispatched(payload.eventId);
+      }
+      console.info(
+        `[FCM DIRECT USER] email=${payload.targetEmail || "-"} uid=${payload.targetUserId || "-"} sent=${batchRes.sentCount}/${batchRes.totalTargets}`
+      );
+      return res.json({
+        mode: "direct_user_tokens",
+        eventId: payload.eventId,
+        ...batchRes
+      });
+    }
+
+    const targetTopic = payload.topic || GLOBAL_TOPIC;
+
+    // 3. Deduplicación en servidor para difusión global
     if (isEventRecentlyDispatched(payload.eventId)) {
       return res.json({
         mode: "fcm_http_v1_single_topic",
-        topic: GLOBAL_TOPIC,
+        topic: targetTopic,
         eventId: payload.eventId,
         deduplicated: true,
         sentCount: 0,
@@ -823,10 +1390,10 @@ async function handlePushDispatch(req, res) {
       });
     }
 
-    // Difusión global estricta por TÓPICO ÚNICO ('all_users') sin multicast duplicado
+    // 4. Difusión global por tópico solicitado ('all_users' o 'admin_alerts')
     const topicResult = await sendFcmV1Message(
       accessToken,
-      { topic: GLOBAL_TOPIC },
+      { topic: targetTopic },
       payload
     );
 
@@ -834,7 +1401,7 @@ async function handlePushDispatch(req, res) {
       console.error("[FCM TOPIC ERROR]", topicResult);
       return res.status(topicResult.status || 502).json({
         mode: "fcm_http_v1_single_topic",
-        topic: GLOBAL_TOPIC,
+        topic: targetTopic,
         eventId: payload.eventId,
         sentCount: 0,
         failureCount: 1,
@@ -845,12 +1412,12 @@ async function handlePushDispatch(req, res) {
 
     markEventDispatched(payload.eventId);
     console.info(
-      `[FCM TOPIC OK] topic=${GLOBAL_TOPIC} eventId=${payload.eventId} messageId=${topicResult.name}`
+      `[FCM TOPIC OK] topic=${targetTopic} eventId=${payload.eventId} messageId=${topicResult.name}`
     );
 
     return res.json({
       mode: "fcm_http_v1_single_topic",
-      topic: GLOBAL_TOPIC,
+      topic: targetTopic,
       eventId: payload.eventId,
       messageId: topicResult.name,
       sentCount: 1,
@@ -863,6 +1430,7 @@ async function handlePushDispatch(req, res) {
   }
 }
 
+app.post("/api/push/notify-admin", pushRateLimiter, requireNotifyAdminAuth, handleNotifyAdmin);
 app.post("/api/push/new-raffle", pushRateLimiter, requireAdminAuth, handlePushDispatch);
 app.post("/api/push/global", pushRateLimiter, requireAdminAuth, handlePushDispatch);
 app.post("/api/push/direct", pushRateLimiter, requireAdminAuth, handlePushDispatch);
@@ -871,6 +1439,6 @@ app.post("/", pushRateLimiter, requireAdminAuth, handlePushDispatch);
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(
-    `Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT} (projectId: ${getEffectiveProjectId()}, tópico único: ${GLOBAL_TOPIC})`
+    `Gema Win FCM HTTP v1 Relay escuchando en puerto ${PORT} (projectId: ${getEffectiveProjectId()}, tópicos: ${GLOBAL_TOPIC}, ${ADMIN_ALERTS_TOPIC})`
   );
 });
