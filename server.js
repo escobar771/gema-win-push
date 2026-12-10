@@ -471,6 +471,7 @@ async function updateTokenTopicSubscription(accessToken, token, topic, subscribe
   const endpoint = subscribe
     ? "https://iid.googleapis.com/iid/v1:batchAdd"
     : "https://iid.googleapis.com/iid/v1:batchRemove";
+  const tokenTail = String(token).slice(-8);
   try {
     const resp = await fetch(endpoint, {
       method: "POST",
@@ -484,15 +485,34 @@ async function updateTokenTopicSubscription(accessToken, token, topic, subscribe
         registration_tokens: [token]
       })
     });
+    const rawText = await resp.text().catch(() => "");
+    let json = {};
+    try {
+      json = JSON.parse(rawText);
+    } catch (_) {}
+
     if (!resp.ok) {
-      const errBody = await resp.text().catch(() => "");
       console.warn(
-        `[FCM TOPIC SUB WARN] topic=${topic} subscribe=${subscribe} status=${resp.status} body=${errBody.slice(0, 160)}`
+        `[FCM TOPIC SUB WARN] topic=${topic} subscribe=${subscribe} token=...${tokenTail} status=${resp.status} body=${rawText.slice(0, 200)}`
       );
+      return false;
     }
-    return resp.ok;
+
+    const results = Array.isArray(json?.results) ? json.results : [];
+    const firstError = results.find((r) => r && r.error)?.error || "";
+    if (firstError) {
+      console.warn(
+        `[FCM TOPIC SUB WARN] topic=${topic} subscribe=${subscribe} token=...${tokenTail} iidError=${firstError}`
+      );
+      return false;
+    }
+
+    console.info(
+      `[FCM TOPIC SUB OK] topic=${topic} subscribe=${subscribe} token=...${tokenTail} status=${resp.status}`
+    );
+    return true;
   } catch (err) {
-    console.warn(`[FCM TOPIC SUB ERROR] topic=${topic}: ${err?.message || err}`);
+    console.warn(`[FCM TOPIC SUB ERROR] topic=${topic} token=...${tokenTail}: ${err?.message || err}`);
     return false;
   }
 }
@@ -601,7 +621,14 @@ async function runFirestoreStructuredQuery(accessToken, structuredQuery) {
     },
     body: JSON.stringify({ structuredQuery })
   });
-  if (!resp.ok) return [];
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    const fromCol = structuredQuery?.from?.[0]?.collectionId || "unknown";
+    console.warn(
+      `[FIRESTORE QUERY WARN] collection=${fromCol} status=${resp.status} body=${errText.slice(0, 200)}`
+    );
+    return [];
+  }
   const rows = await resp.json().catch(() => []);
   return Array.isArray(rows) ? rows.filter((r) => r && r.document) : [];
 }
@@ -697,7 +724,69 @@ async function resolveAdminTokensFromFirestore(accessToken) {
     })
   );
 
-  return Array.from(tokenSet);
+  // Fallback directo sobre fcm_tokens por si alguna query estructurada no devuelve resultados
+  try {
+    const listResp = await fetch(`${firestoreBaseUrl()}/fcm_tokens?pageSize=300`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (listResp.ok) {
+      const listJson = await listResp.json().catch(() => ({}));
+      (listJson?.documents || []).forEach((doc) => {
+        const fields = doc?.fields;
+        if (!fields || fields.active?.booleanValue === false) return;
+        const email = String(fields.email?.stringValue || "").trim().toLowerCase();
+        const isAdminFlag = fields.isAdmin?.booleanValue === true;
+        if (isAdminFlag || (email && adminEmails.includes(email))) {
+          const tok = String(fields.token?.stringValue || "").trim();
+          if (tok.length >= 20) tokenSet.add(tok);
+        }
+      });
+    }
+  } catch (_) {}
+
+  const resolved = Array.from(tokenSet);
+  console.info(
+    `[FCM RESOLVE ADMIN] adminEmails=${adminEmails.join(",")} tokensFound=${resolved.length}`
+  );
+  return resolved;
+}
+
+async function resolveAllActiveTokensFromFirestore(accessToken) {
+  const tokenSet = new Set();
+  try {
+    const resp = await fetch(`${firestoreBaseUrl()}/fcm_tokens?pageSize=300`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (resp.ok) {
+      const json = await resp.json().catch(() => ({}));
+      (json?.documents || []).forEach((doc) => {
+        const fields = doc?.fields;
+        if (!fields || fields.active?.booleanValue === false) return;
+        const tok = String(fields.token?.stringValue || "").trim();
+        if (tok.length >= 20) tokenSet.add(tok);
+      });
+    }
+  } catch (err) {
+    console.warn("[FCM RESOLVE ALL WARN] fcm_tokens scan:", err?.message || err);
+  }
+
+  try {
+    const usersResp = await fetch(`${firestoreBaseUrl()}/users?pageSize=300`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (usersResp.ok) {
+      const usersJson = await usersResp.json().catch(() => ({}));
+      (usersJson?.documents || []).forEach((doc) => {
+        extractTokensFromUserDocFields(doc?.fields, tokenSet);
+      });
+    }
+  } catch (err) {
+    console.warn("[FCM RESOLVE ALL WARN] users scan:", err?.message || err);
+  }
+
+  const resolved = Array.from(tokenSet);
+  console.info(`[FCM RESOLVE ALL] activeTokensFound=${resolved.length}`);
+  return resolved;
 }
 
 async function resolveUserTokensFromFirestore(accessToken, { targetEmail, targetUserId }) {
@@ -1020,7 +1109,7 @@ async function sendFcmV1Message(accessToken, target, payload) {
     openEncuesta: String(Boolean(openEncuestaFlag)),
     eventId: String(payload.eventId || ""),
     alertId: String(payload.eventId || ""),
-    topic: String(target.topic || GLOBAL_TOPIC),
+    topic: String(target.topic || payload.topic || GLOBAL_TOPIC),
     title: String(payload.title || ""),
     body: String(payload.body || ""),
     click_action: String(resolvedClickAction)
@@ -1062,6 +1151,10 @@ async function sendFcmV1Message(accessToken, target, payload) {
     }
   };
 
+  const targetDesc = target.topic
+    ? `topic:${target.topic}`
+    : `token:...${String(target.token || "").slice(-8)}`;
+
   const resp = await fetch(fcmUrl, {
     method: "POST",
     headers: {
@@ -1078,6 +1171,9 @@ async function sendFcmV1Message(accessToken, target, payload) {
   } catch (_) {}
 
   if (resp.ok) {
+    console.info(
+      `[FCM v1 SENT] target=${targetDesc} type=${payload.type} eventId=${payload.eventId} messageId=${json.name || "-"}`
+    );
     return { ok: true, name: json.name || "" };
   }
 
@@ -1085,11 +1181,15 @@ async function sendFcmV1Message(accessToken, target, payload) {
     json?.error?.details?.find((d) => d.errorCode)?.errorCode ||
     json?.error?.status ||
     "";
+  const errMsg = json?.error?.message || text;
+  console.error(
+    `[FCM v1 ERROR] target=${targetDesc} type=${payload.type} eventId=${payload.eventId} httpStatus=${resp.status} errorCode=${fcmErrorCode || "-"} message=${String(errMsg).slice(0, 220)}`
+  );
   return {
     ok: false,
     status: resp.status,
     errorCode: fcmErrorCode,
-    message: json?.error?.message || text
+    message: errMsg
   };
 }
 
@@ -1135,15 +1235,20 @@ app.post("/api/tokens/register", tokenRateLimiter, requireFirebaseUserAuth, asyn
       isAdmin: isAdminUser
     });
 
-    await Promise.all([
+    const [globalSubOk, adminSubOk] = await Promise.all([
       updateTokenTopicSubscription(accessToken, token, GLOBAL_TOPIC, true),
       updateTokenTopicSubscription(accessToken, token, ADMIN_ALERTS_TOPIC, isAdminUser)
     ]);
 
+    console.info(
+      `[FCM REGISTER] uid=${req.firebaseUser.uid} email=${cleanEmail || "-"} isAdmin=${isAdminUser} token=...${token.slice(-8)} globalSubOk=${globalSubOk} adminSubOk=${adminSubOk}`
+    );
+
     return res.json({
       ok: true,
       topic: GLOBAL_TOPIC,
-      adminTopicSubscribed: isAdminUser,
+      globalTopicSubscribed: globalSubOk,
+      adminTopicSubscribed: isAdminUser && adminSubOk,
       tokenId: tokenDocId(token)
     });
   } catch (err) {
@@ -1267,7 +1372,7 @@ async function handleNotifyAdmin(req, res) {
     if (topicResult.ok || batchRes.sentCount > 0) {
       markEventDispatched(payload.eventId);
       console.info(
-        `[FCM ADMIN OK] type=${normType} eventId=${payload.eventId} topicOk=${topicResult.ok} tokensSent=${batchRes.sentCount}/${batchRes.totalTargets}`
+        `[FCM ADMIN DISPATCH] type=${normType} eventId=${payload.eventId} topicOk=${topicResult.ok} topicMessageId=${topicResult.name || "-"} tokensSent=${batchRes.sentCount}/${batchRes.totalTargets} tokenMessageId=${batchRes.messageId || "-"}`
       );
       return res.json({
         mode: "admin_topic_and_tokens",
@@ -1390,39 +1495,50 @@ async function handlePushDispatch(req, res) {
       });
     }
 
-    // 4. Difusión global por tópico solicitado ('all_users' o 'admin_alerts')
-    const topicResult = await sendFcmV1Message(
-      accessToken,
-      { topic: targetTopic },
-      payload
-    );
+    // 4. Difusión global por tópico solicitado ('all_users' o 'admin_alerts') + respaldo por tokens activos
+    const [topicResult, fallbackTokens] = await Promise.all([
+      sendFcmV1Message(accessToken, { topic: targetTopic }, payload),
+      targetTopic === GLOBAL_TOPIC
+        ? resolveAllActiveTokensFromFirestore(accessToken)
+        : targetTopic === ADMIN_ALERTS_TOPIC
+          ? resolveAdminTokensFromFirestore(accessToken)
+          : Promise.resolve([])
+    ]);
 
-    if (!topicResult.ok) {
-      console.error("[FCM TOPIC ERROR]", topicResult);
+    const batchRes =
+      fallbackTokens.length > 0
+        ? await sendToTokenList(accessToken, fallbackTokens, payload)
+        : { totalTargets: 0, sentCount: 0, failureCount: 0, invalidTokens: [], messageId: "", lastError: "" };
+
+    if (!topicResult.ok && batchRes.sentCount === 0) {
+      console.error("[FCM TOPIC ERROR]", { topicResult, batchRes });
       return res.status(topicResult.status || 502).json({
-        mode: "fcm_http_v1_single_topic",
+        mode: "fcm_http_v1_topic_and_tokens",
         topic: targetTopic,
         eventId: payload.eventId,
         sentCount: 0,
-        failureCount: 1,
+        failureCount: Math.max(1, batchRes.failureCount),
         errorCode: topicResult.errorCode,
-        error: topicResult.message
+        error: topicResult.message || batchRes.lastError || "Error enviando push global"
       });
     }
 
     markEventDispatched(payload.eventId);
     console.info(
-      `[FCM TOPIC OK] topic=${targetTopic} eventId=${payload.eventId} messageId=${topicResult.name}`
+      `[FCM GLOBAL DISPATCH] topic=${targetTopic} eventId=${payload.eventId} topicOk=${topicResult.ok} topicMessageId=${topicResult.name || "-"} tokensSent=${batchRes.sentCount}/${batchRes.totalTargets} tokenMessageId=${batchRes.messageId || "-"}`
     );
 
     return res.json({
-      mode: "fcm_http_v1_single_topic",
+      mode: "fcm_http_v1_topic_and_tokens",
       topic: targetTopic,
+      topicOk: topicResult.ok,
       eventId: payload.eventId,
-      messageId: topicResult.name,
-      sentCount: 1,
-      failureCount: 0,
-      invalidTokens: []
+      messageId: topicResult.name || batchRes.messageId || "",
+      sentCount: Math.max(topicResult.ok ? 1 : 0, batchRes.sentCount),
+      tokenTargets: batchRes.totalTargets,
+      tokenSentCount: batchRes.sentCount,
+      failureCount: batchRes.failureCount,
+      invalidTokens: batchRes.invalidTokens
     });
   } catch (err) {
     console.error("FCM HTTP v1 relay error:", err);
