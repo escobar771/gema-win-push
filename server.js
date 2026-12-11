@@ -1094,14 +1094,25 @@ async function sendFcmV1Message(accessToken, target, payload) {
   const projectId = getEffectiveProjectId();
   const fcmUrl = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
   const resolvedClickAction = resolveClickAction(payload.action, payload.type, payload.route);
-  const safeTag = buildSafeNotificationTag(payload.eventId, payload.type, payload.raffleId);
   const openEncuestaFlag =
     payload.openEncuesta || resolvedClickAction === "com.example.gemawin.OPEN_ENCUESTA";
+  const normType = String(payload.type || "").trim().toUpperCase();
+  const targetRole =
+    target.topic === ADMIN_ALERTS_TOPIC ||
+    payload.topic === ADMIN_ALERTS_TOPIC ||
+    ALLOWED_ADMIN_NOTIFY_TYPES.has(normType)
+      ? "admin"
+      : "user";
+  const timestampStr = String(Date.now());
 
   const dataPayload = {
+    title: String(payload.title || ""),
+    body: String(payload.body || ""),
     type: String(payload.type || ""),
-    action: String(payload.action || resolvedClickAction.replace("com.example.gemawin.", "")),
+    targetRole: String(targetRole),
     route: String(payload.route || "home"),
+    timestamp: timestampStr,
+    action: String(payload.action || resolvedClickAction.replace("com.example.gemawin.", "")),
     targetScreen: String(payload.route || "home"),
     raffleId: String(payload.raffleId || ""),
     raffleTitle: String(payload.raffleTitle || ""),
@@ -1110,44 +1121,31 @@ async function sendFcmV1Message(accessToken, target, payload) {
     eventId: String(payload.eventId || ""),
     alertId: String(payload.eventId || ""),
     topic: String(target.topic || payload.topic || GLOBAL_TOPIC),
-    title: String(payload.title || ""),
-    body: String(payload.body || ""),
     click_action: String(resolvedClickAction)
   };
-  if (payload.orderId) dataPayload.orderId = String(payload.orderId);
+  if (payload.orderId != null && String(payload.orderId).trim() !== "") {
+    dataPayload.orderId = String(payload.orderId);
+  }
   if (payload.rejectionMessage) dataPayload.rejectionMessage = String(payload.rejectionMessage);
   if (payload.winningNumber) dataPayload.winningNumber = String(payload.winningNumber);
   if (payload.winnerName) dataPayload.winnerName = String(payload.winnerName);
   if (payload.prize) dataPayload.prize = String(payload.prize);
-  if (payload.place) dataPayload.place = String(payload.place);
+  if (payload.place != null && String(payload.place).trim() !== "") {
+    dataPayload.place = String(payload.place);
+  }
   if (payload.drawDate) dataPayload.drawDate = String(payload.drawDate);
   if (payload.customerName) dataPayload.customerName = String(payload.customerName);
   if (payload.numbers) dataPayload.numbers = String(payload.numbers);
 
+  // Payload 100% data-only (sin bloque 'notification' ni 'android.notification')
+  // para garantizar que Android siempre invoque onMessageReceived() incluso con la app cerrada.
   const message = {
     ...target,
-    notification: {
-      title: payload.title,
-      body: payload.body
-    },
     data: dataPayload,
     android: {
       priority: "HIGH",
-      collapse_key: safeTag,
       ttl: "86400s",
-      notification: {
-        title: payload.title,
-        body: payload.body,
-        channel_id: "rifas_gema_channel",
-        icon: "ic_stat_gemawin",
-        color: "#10B981",
-        default_sound: true,
-        default_vibrate_timings: true,
-        notification_priority: "PRIORITY_MAX",
-        visibility: "PUBLIC",
-        tag: safeTag,
-        click_action: resolvedClickAction
-      }
+      direct_boot_ok: true
     }
   };
 
@@ -1172,7 +1170,7 @@ async function sendFcmV1Message(accessToken, target, payload) {
 
   if (resp.ok) {
     console.info(
-      `[FCM v1 SENT] target=${targetDesc} type=${payload.type} eventId=${payload.eventId} messageId=${json.name || "-"}`
+      `[FCM v1 DATA-ONLY SENT] target=${targetDesc} targetRole=${targetRole} type=${payload.type} eventId=${payload.eventId} priority=HIGH direct_boot_ok=true messageId=${json.name || "-"}`
     );
     return { ok: true, name: json.name || "" };
   }
